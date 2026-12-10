@@ -37,8 +37,9 @@ export class ClientDispatcher {
 
     // Fan a decoded broadcast out to every connection that handles `typeName`.
     // A throwing handler is isolated so it cannot starve the other connections.
-    dispatch(typeName: string, channel: string, message: any): void {
-        for (const handlers of this.connections.values()) {
+    dispatch(typeName: string, channel: string, message: any, accepts?: (id: string) => boolean): void {
+        for (const [id, handlers] of this.connections) {
+            if (accepts && !accepts(id)) continue
             const handler = handlers[typeName]
             if (!handler) {
                 continue

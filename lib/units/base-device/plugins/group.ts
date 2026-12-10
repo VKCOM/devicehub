@@ -1,3 +1,4 @@
+import {randomUUID} from 'node:crypto'
 import syrup from '@devicefarmer/stf-syrup'
 import logger from '../../../util/logger.js'
 import wireutil from '../../../wire/util.js'
@@ -15,6 +16,7 @@ import {
 } from '../../../wire/wire.js'
 
 interface OwnerState {
+    sessionId?: string
     email: string
     name: string
     group: string
@@ -103,6 +105,7 @@ export class GroupManager extends EventEmitter<GroupEvents> {
                 this.leave('takeover', false)
             }
 
+            owner = {...owner, sessionId: randomUUID()}
             this.currentOwner = owner
             this.inactivity.start(timeout, () => {
                 this.leave('automatic_timeout')
@@ -117,6 +120,12 @@ export class GroupManager extends EventEmitter<GroupEvents> {
             super.emit('error', `Failed to join group ${JSON.stringify(owner)}, Error: ${err?.message}`)
             return this.currentOwner
         }
+    }
+
+    releaseIfCurrent(expectedOwner?: string, expectedSession?: string) {
+        if (expectedOwner !== undefined && ((this.currentOwner?.email ?? '') !== expectedOwner ||
+            (this.currentOwner?.sessionId ?? '') !== (expectedSession ?? ''))) return
+        this.leave('ungroup_request')
     }
 
     leave(reason: string, send = true) {
@@ -236,7 +245,7 @@ export default syrup.serial()
                         return
                     }
 
-                    plugin.leave('ungroup_request')
+                    plugin.releaseIfCurrent(message.expectedOwner, message.expectedSession)
                     transport.send([
                         channel,
                         reply.okay()

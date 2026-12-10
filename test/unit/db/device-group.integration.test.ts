@@ -4,7 +4,7 @@
  *   MONGODB_INTEGRATION_TESTS=1 npx vitest run test/unit/db/device-group.integration.test.ts
  * MONGODB_PORT_27017_TCP points to the server (default mongodb://127.0.0.1:27017).
  */
-import {afterAll, beforeAll, beforeEach, describe, expect, it} from 'vitest'
+import {afterAll, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest'
 
 const enabled = process.env.MONGODB_INTEGRATION_TESTS === '1'
 
@@ -30,6 +30,148 @@ describe.skipIf(!enabled)('device group updates (real MongoDB)', () => {
 
     const insert = (serial: string, groupFields: Record<string, unknown>) =>
         devices().insertOne({serial, group: {id: 'g1', origin: 'g1', name: 'one', originName: 'one', ...groupFields}})
+
+    describe('moving an origin', () => {
+        const target = {id: 'B', name: 'New origin', class: 'bookable', dates: [{}], users: [], devices: []}
+
+        beforeEach(async() => {
+            await db.groups.deleteMany({})
+            await db.groups.insertMany([
+                {...target, id: 'A', devices: ['s1']},
+                {...target},
+                {...target, id: 'T', class: 'once', owner: {email: 'owner'}, devices: ['s1']}
+            ])
+        })
+
+        it('preserves the current booking and returns to the new origin when it ends', async() => {
+            const {moveDeviceOrigin, finishDeviceBooking} = await import('../../../lib/db/device-placement.js')
+            await insert('s1', {id: 'T', origin: 'A', name: 'booking', lock: true})
+            expect(await moveDeviceOrigin('s1', 'B')).toBe('moved')
+            expect(await group('s1')).toMatchObject({id: 'T', origin: 'B', name: 'booking', lock: true})
+            expect((await db.groups.findOne({id: 'A'})).devices).toEqual([])
+            expect((await db.groups.findOne({id: 'B'})).devices).toEqual(['s1'])
+            expect((await db.groups.findOne({id: 'T'})).devices).toEqual(['s1'])
+            expect(await moveDeviceOrigin('s1', 'B')).toBe('unchanged')
+            await finishDeviceBooking('s1', 'another-booking')
+            expect((await group('s1')).id).toBe('T')
+            await finishDeviceBooking('s1', 'T')
+            expect(await group('s1')).toMatchObject({id: 'B', origin: 'B', name: target.name, lock: true})
+        })
+
+        it('moves the current group with the origin outside a booking window', async() => {
+            const {moveDeviceOrigin} = await import('../../../lib/db/device-placement.js')
+            await insert('s1', {id: 'A', origin: 'A'})
+            expect(await moveDeviceOrigin('s1', 'T')).toBe('invalid origin')
+            expect(await moveDeviceOrigin('s1', 'B', {allowedOrigins: []})).toBe('not found')
+            expect(await moveDeviceOrigin('s1', 'B')).toBe('moved')
+            expect(await group('s1')).toMatchObject({id: 'B', origin: 'B'})
+        })
+
+        it('keeps the existing booking admission rule', async() => {
+            const {moveDeviceOrigin} = await import('../../../lib/db/device-placement.js')
+            await insert('s1', {id: 'T', origin: 'A'})
+            await db.groups.updateOne({id: 'B'}, {$set: {users: ['owner']}})
+            expect(await moveDeviceOrigin('s1', 'B')).toBe('booked')
+            expect(await group('s1')).toMatchObject({id: 'T', origin: 'A'})
+        })
+    })
+
+    it('advances recurring windows once across two API instances and charges quota once', async() => {
+        const {advanceBooking} = await import('../../../lib/units/api/booking-scheduler.js')
+        const {moveDeviceOrigin} = await import('../../../lib/db/device-placement.js')
+        await db.groups.deleteMany({})
+        const dates = [1, 3].map(day => ({start: new Date(day * 1000), stop: new Date((day + 1) * 1000)}))
+        const base = {users: [], dates, devices: [], class: 'bookable', repetitions: 0, state: 'ready'}
+        await db.groups.insertMany([{...base, id: 'A', devices: ['s1']}, {...base, id: 'B'},
+            {...base, id: 'T', class: 'daily', isActive: true, devices: ['s1'], repetitions: 1,
+                owner: {email: 'owner'}, duration: 2000, users: ['owner']}])
+        await db.users.insertOne({email: 'owner', groups: {subscribed: ['T'], quotas: {consumed: {number: 1, duration: 2000}}}})
+        await insert('s1', {id: 'T', origin: 'A'})
+        expect(await moveDeviceOrigin('s1', 'B')).toBe('moved')
+        const advance = (time: number) => advanceBooking('T', new Date(time))
+        expect((await Promise.all([advance(2000), advance(2000)])).filter(Boolean)).toEqual(['updated'])
+        expect(await group('s1')).toMatchObject({id: 'B', origin: 'B'})
+        expect(await db.groups.findOne({id: 'T'})).toMatchObject({isActive: false, repetitions: 0, dates: [dates[1]]})
+        expect((await db.users.findOne({email: 'owner'})).groups.quotas.consumed.duration).toBe(1000)
+        await advance(3000)
+        expect(await group('s1')).toMatchObject({id: 'T', origin: 'B'})
+        expect((await Promise.all([advance(4000), advance(4000)])).filter(Boolean)).toEqual(['deleted'])
+        expect(await group('s1')).toMatchObject({id: 'B', origin: 'B'})
+        expect((await db.users.findOne({email: 'owner'})).groups).toMatchObject({
+            subscribed: [], quotas: {consumed: {number: 0, duration: 0}}
+        })
+    })
+
+    it('retries catalog delivery independently on each gateway after commit', async() => {
+        const {followCatalog, catalogTransaction, appendCatalogEvent} = await import('../../../lib/db/catalog-events.js')
+        const seen: number[][] = [[], []]
+        let rejected = false
+        const stops = await Promise.all(seen.map(async(list, i) => followCatalog(async batch => {
+            if (i === 0 && !rejected) { rejected = true; throw new Error('temporary disconnect') }
+            list.push(...batch.map(row => row.revision))
+        }, () => {}, () => {})))
+        try {
+            await expect(catalogTransaction(async session => {
+                await appendCatalogEvent({type: 'group', id: 'aborted', publicSchedule: false}, session)
+                throw new Error('abort')
+            })).rejects.toThrow('abort')
+            await catalogTransaction(session => appendCatalogEvent({type: 'group', id: 'x', publicSchedule: false}, session))
+            await vi.waitFor(() => {
+                expect(seen[0]).toHaveLength(1)
+                expect(seen[0]).toEqual(seen[1])
+            }, {timeout: 5000})
+            expect(await db.collection('catalogEvents').countDocuments({type: 'group', id: 'aborted', publicSchedule: false})).toBe(0)
+        }
+        finally { for (const stop of stops) stop() }
+    })
+
+    it('persists alert edits and preserves the shared alert when resetting personal settings', async() => {
+        const {STF_ADMIN_EMAIL} = await import('../../../lib/util/apiutil.js')
+        await db.users.insertOne({email: STF_ADMIN_EMAIL, privilege: 'admin', settings: {dateFormat: 'yyyy'}})
+        expect(await dbapi.updateUsersAlertMessage({activation: 'True', data: 'Maintenance'})).toMatchObject({
+            matchedCount: 1, modifiedCount: 1, alertMessage: {activation: 'True', data: 'Maintenance'}
+        })
+        await dbapi.updateUsersAlertMessage({level: 'Warning'})
+        await dbapi.resetUserSettings(STF_ADMIN_EMAIL)
+        expect((await dbapi.loadUser(STF_ADMIN_EMAIL)).settings).toEqual({
+            alertMessage: {activation: 'True', data: 'Maintenance', level: 'Warning'}
+        })
+        const events = await db.collection('catalogEvents').find({type: 'alert'}).toArray()
+        expect(events).toHaveLength(2)
+    })
+
+    it('retains direct membership and access through another team after a removal', async() => {
+        await db.groups.insertOne({id: 'team-group', users: [], moderators: [], owner: {email: 'boss'}})
+        await db.users.insertMany(['member', 'direct'].map(email => ({email, groups: {subscribed: []}})))
+        await dbapi.addGroupUser('team-group', 'direct')
+        const first = await dbapi.createTeam('one', ['team-group'], ['member', 'direct'])
+        const second = await dbapi.createTeam('two', ['team-group'], ['member'])
+        await dbapi.removeUserFromTeam(first.id, 'member')
+        expect((await dbapi.loadUser('member')).groups.subscribed).toContain('team-group')
+        await dbapi.deleteTeam(first.id)
+        expect((await dbapi.loadUser('direct')).groups.subscribed).toContain('team-group')
+        await dbapi.deleteTeam(second.id)
+        expect((await dbapi.loadUser('member')).groups.subscribed).not.toContain('team-group')
+    })
+
+    it('rechecks owner, session and privilege before issuing a queued release', async() => {
+        const {processRelease} = await import('../../../lib/units/api/device-releases.js')
+        const job = {serial: 's', provider: 'p', email: 'controller', sessionId: 'first'}
+        const tx = {runTransaction: vi.fn().mockResolvedValue({success: true})}
+        await db.devices.insertOne({serial: 's', provider: {name: 'p'}, group: {id: 'B'},
+            owner: {email: 'controller', sessionId: 'first'}})
+        await db.users.insertOne({email: 'controller', privilege: 'admin', groups: {subscribed: []}})
+        await processRelease(job, tx)
+        expect(tx.runTransaction).not.toHaveBeenCalled()
+        await dbapi.revokeAdmin('controller')
+        const queued = await db.collection('deviceReleases').findOne({email: 'controller'})
+        expect(queued).toMatchObject(job)
+        await processRelease(queued, tx)
+        expect(tx.runTransaction.mock.calls[0][3]).toMatchObject({expectedOwner: 'controller', expectedSession: 'first'})
+        await db.devices.updateOne({serial: 's'}, {$set: {'owner.sessionId': 'second'}})
+        await processRelease(queued, tx)
+        expect(tx.runTransaction).toHaveBeenCalledTimes(1)
+    })
 
     describe('lockDeviceByCurrent', () => {
         it('locks a device of one of the user groups', async() => {

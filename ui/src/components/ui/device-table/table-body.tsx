@@ -29,16 +29,15 @@ export const TableBody = observer(({ rows, isDataLoaded }: TableBodyProps) => {
       {virtualizer.getVirtualItems().map((virtualRow, index) => {
         const row = rows[virtualRow.index]
         const deviceState = row.getValue<DeviceState>('state')
-        const needUpdate = row.original.needUpdate
 
         return (
           <TableRow
             key={row.id}
             cells={row.getVisibleCells()}
             columnVisibility={deviceTableState.columnVisibility}
+            device={row.original}
             deviceState={deviceState}
             isDataLoaded={isDataLoaded}
-            needUpdate={needUpdate}
             rowSize={virtualRow.size}
             transformValue={virtualRow.start - index * virtualRow.size}
           />

@@ -20,7 +20,7 @@ export default syrup.serial()
     .define(function(options, solo, WdaClient, transport, group) {
         const log = logger.createLogger('device:plugins:screen:stream')
         const wss = new webSocketServer.Server({port: options.screenPort})
-        if (options.silent) group.on('leave', () => {
+        group.on('leave', () => {
             for (const client of wss.clients) client.close(1008, 'Device session ended')
         })
         const url = iosutil.getUri(options.wdaHost, options.mjpegPort)
