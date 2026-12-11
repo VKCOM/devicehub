@@ -48,7 +48,6 @@ export class Log extends EventEmitter {
 
     private static readonly unitColors: Record<string, chalk.ChalkChain[]> = {
         websocket: [chalk.gray, chalk.bgBlack],
-        'groups-engine': [chalk.gray, chalk.bgBlack],
         poorxy: [chalk.gray, chalk.bgBlack],
         api: [chalk.green, chalk.bgGreen],
         proxy: [chalk.magenta, chalk.bgMagenta],

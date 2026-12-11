@@ -49,7 +49,7 @@ describe('group.invite', () => {
         expect(deps.fail).toHaveBeenCalledWith('s1', 'rc', 'db down')
     })
 
-    it('treats an unknown device as free and lets the device answer', () => {
+    it('reports no foreign owner for an absent owner field', () => {
         expect(foreignOwner(null, user)).toBeNull()
         expect(foreignOwner({owner: null}, user)).toBeNull()
     })
@@ -70,7 +70,8 @@ describe('group.kick', () => {
     it('releases a device the user owns', async() => {
         const {deps, run} = kick({email: user.email, name: user.name})
         await run('s1', 'rc', request)
-        expect(deps.ungroup).toHaveBeenCalledExactlyOnceWith('s1', 'rc', request.requirements)
+        expect(deps.ungroup).toHaveBeenCalledExactlyOnceWith('s1', 'rc', request.requirements,
+            {expectedOwner: user.email, expectedSession: ''})
         expect(deps.fail).not.toHaveBeenCalled()
     })
 
@@ -84,7 +85,7 @@ describe('group.kick', () => {
     it('lets an admin release a device of another user', async() => {
         const {deps, run} = kick({email: 'other@example.com', name: 'Other'}, 'admin')
         await run('s1', 'rc', request)
-        expect(deps.loadDevice).not.toHaveBeenCalled()
+        expect(deps.loadDevice).toHaveBeenCalledWith('s1')
         expect(deps.ungroup).toHaveBeenCalledOnce()
     })
 

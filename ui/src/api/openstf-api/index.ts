@@ -57,6 +57,7 @@ import type {
   GroupListResponseGroupsItem,
   UpdateDefaultUserGroupsQuotasParams,
   AlertMessageResponse,
+  AlertMessagePayload,
   AlertMessage,
   Token,
   Team,
@@ -371,6 +372,12 @@ export const revokeAdmin = async (email: string): Promise<boolean> => {
 
 export const getAlertMessage = async (): Promise<AlertMessage> => {
   const { data } = await openstfApiClient.get<AlertMessageResponse>(OPENSTF_API_ROUTES.alertMessage)
+
+  return data.alertMessage
+}
+
+export const updateAlertMessage = async (message: AlertMessagePayload): Promise<AlertMessage> => {
+  const { data } = await openstfApiClient.put<AlertMessageResponse>(OPENSTF_API_ROUTES.alertMessage, message)
 
   return data.alertMessage
 }

@@ -16,9 +16,7 @@ export default async function setupDb(conn: Db): Promise<Db> {
         const index: Record<string, 1> = {[options.primaryKey]: 1}
 
         try {
-            await conn.createCollection(table, {
-                changeStreamPreAndPostImages: {enabled: true},
-            })
+            await conn.createCollection(table)
 
             log.info('Table "%s" created', table)
 

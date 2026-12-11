@@ -482,6 +482,7 @@ message OwnerMessage {
   required string email = 1;
   required string name = 2;
   required string group = 3;
+  optional string sessionId = 4;
 }
 
 message GroupMessage {
@@ -499,6 +500,8 @@ message AutoGroupMessage {
 
 message UngroupMessage {
   repeated DeviceRequirement requirements = 2;
+  optional string expectedOwner = 3;
+  optional string expectedSession = 4;
 }
 
 message JoinGroupMessage {

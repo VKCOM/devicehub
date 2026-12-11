@@ -37,10 +37,6 @@ import {ProcessorRouting} from './routing.js'
 import {PresenceTracker, type PresenceEvent} from './presence.js'
 import {SilentDevices} from './silent-devices.js'
 import {
-    UserChangeMessage,
-    GroupChangeMessage,
-    DeviceGroupChangeMessage,
-    GroupUserChangeMessage,
     DeviceHeartbeatMessage,
     DeviceLogMessage,
     TransactionProgressMessage,
@@ -375,10 +371,6 @@ export default db.ensureConnectivity(async(options: Options) => {
         handlers.set(Any.typeNameToUrl(type.typeName), {type, handle})
     }
 
-    on(UserChangeMessage, forwardToApp)
-    on(GroupChangeMessage, forwardToApp)
-    on(DeviceGroupChangeMessage, forwardToApp)
-    on(GroupUserChangeMessage, forwardToApp)
     on(DeviceLogMessage, forwardToApp)
     on(TransactionProgressMessage, forwardToApp)
     on(TransactionDoneMessage, forwardToApp)
@@ -417,8 +409,8 @@ export default db.ensureConnectivity(async(options: Options) => {
         await dbapi.saveIosDeviceInitialState(options.publicIp, message)
         ctx.sendToDevice(wireutil.pack(DeviceRegisteredMessage, {serial: message.serial}))
     })
-    on(InitializeIosDeviceState, (ctx, message) => {
-        dbapi.initializeIosDeviceState(options.publicIp, message)
+    on(InitializeIosDeviceState, async (ctx, message) => {
+        await dbapi.initializeIosDeviceState(options.publicIp, message)
     })
     on(DevicePresentMessage, async (ctx, message) => {
         await dbapi.setDevicePresent(message.serial, message.presenceChangedAt)
@@ -441,6 +433,7 @@ export default db.ensureConnectivity(async(options: Options) => {
         try {
             const user = await UserModel.lookupUserByAdbFingerprint(message.fingerprint)
             if (user) {
+                if (!await DeviceModel.canAccessDevice(user.email, message.serial)) return
                 ctx.sendToDevice(wireutil.envelope(
                     new wire.AutoGroupMessage(
                         new wire.OwnerMessage(user.email, user.name, user.group),
@@ -456,6 +449,7 @@ export default db.ensureConnectivity(async(options: Options) => {
         try {
             const user = await dbapi.lookupUserByVncAuthResponse(message.response, message.serial)
             if (user) {
+                if (!await DeviceModel.canAccessDevice(user.email, message.serial)) return
                 ctx.sendToDevice(wireutil.envelope(
                     new wire.AutoGroupMessage(
                         new wire.OwnerMessage(user.email, user.name, user.group),
@@ -488,7 +482,7 @@ export default db.ensureConnectivity(async(options: Options) => {
     })
     on(LeaveGroupMessage, async (ctx, message) => {
         await Promise.all([
-            dbapi.setDeviceState(message.serial, {owner: null, usage: null, timeout: 0}),
+            dbapi.setDeviceState(message.serial, {owner: null, usage: null, timeout: 0}, message.owner),
             dbapi.sendEvent('device_leave'
                 , {}
                 , {deviceSerial: message.serial, userEmail: message.owner!.email, groupId: message.owner!.group}
@@ -502,8 +496,8 @@ export default db.ensureConnectivity(async(options: Options) => {
         const isInOrigin = device ? device.group.id === device.group.origin : false
         ctx.sendToDevice(ctx.reply.okay('success', {isInOrigin}))
     })
-    on(DeviceIdentityMessage, (ctx, message) => {
-        dbapi.saveDeviceIdentity(message.serial, message)
+    on(DeviceIdentityMessage, async (ctx, message) => {
+        await dbapi.saveDeviceIdentity(message.serial, message)
         sendToApp(ctx.data)
     })
     on(AirplaneModeEvent, (ctx, message) => {
@@ -561,7 +555,7 @@ export default db.ensureConnectivity(async(options: Options) => {
         ctx.sendToDevice(ctx.reply.okay('success', {deadDevices}))
     })
     on(DeleteDevice, async (ctx, message) => {
-        DeviceModel.deleteDevice(message.serial)
+        await DeviceModel.deleteDevice(message.serial)
     })
 
     // Dispatch one already-decoded device Envelope to the matching handler with
