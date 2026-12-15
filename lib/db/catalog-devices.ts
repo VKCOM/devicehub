@@ -1,5 +1,6 @@
 import type {ClientSession, Document, Filter, UpdateFilter} from 'mongodb'
 import type {CatalogGroup} from './device-placement.js'
+import {BOOKABLE} from '../util/apiutil.js'
 import db from './index.js'
 import {appendCatalogEvent, catalogTransaction} from './catalog-events.js'
 
@@ -61,6 +62,33 @@ export function updateCatalogDevices(
         if (result.modifiedCount) await recordPlacements(before, session, checkOwners)
         return result
     }, existingSession)
+}
+
+export async function findAvailableDevices(
+    groups: string[],
+    filters: Record<string, unknown>,
+    excludedSerials: string[],
+    limit: number,
+    session: ClientSession
+) {
+    const customFilters = Object.entries(filters)
+        .filter(([, value]) => value !== undefined && value !== null)
+        .map(([field, value]) => ({[field]: typeof value === 'object' && !Array.isArray(value) ? value : {$eq: value}}))
+    const devices = await db.collection<CatalogDevice>('devices').aggregate<{serial: string}>([
+        {$match: {$and: [{
+            serial: {$nin: excludedSerials},
+            'group.origin': {$in: groups},
+            'group.class': BOOKABLE,
+            'group.lock': false,
+            present: true,
+            ready: true,
+            status: 3,
+            owner: null
+        }, ...customFilters]}},
+        {$sample: {size: limit}},
+        {$project: {_id: 0, serial: 1}}
+    ], {session}).toArray()
+    return devices.map(device => device.serial)
 }
 
 export function registerCatalogDevice(serial: string, fields: Document) {

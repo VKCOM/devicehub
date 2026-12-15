@@ -1,5 +1,4 @@
 import asyncio
-import itertools
 import json
 import random
 
@@ -7,16 +6,8 @@ import pytest
 from pytest_check import equal, is_, is_not_none, is_none
 
 from devicehub_client.api.autotests import capture_devices, free_devices
+from devicehub_client.api.groups import get_groups
 from devicehub_client.types import UNSET
-
-
-def raise_multiple(errors):
-    if not errors:  # list emptied, recursion ends
-        return
-    try:
-        raise errors.pop()  # pop removes list entries
-    finally:
-        raise_multiple(errors)  # recursion
 
 
 pytest_plugins = ('pytest_asyncio',)
@@ -24,36 +15,33 @@ pytest_plugins = ('pytest_asyncio',)
 @pytest.mark.smoke
 class TestAutotestsMethods:
     @pytest.mark.asyncio
-    @pytest.mark.xfail
-    async def test_get_groups(self, api_client):
-        async def load_work(worker_number: int):
-            async def shielded_load_work(test_num: int):
-                test_name = f"test_worker_{worker_number}.{test_num}"
-                print(f"Starting {test_name}")
-                devices = await capture_devices.asyncio_detailed(client=api_client, amount=2, run=test_name, timeout=1200)
-                assert devices.status_code in range(200, 300), devices.content
-                assert devices.parsed
-                assert devices.parsed.group
-                group_id = devices.parsed.group.to_dict()["id"]
-                await asyncio.sleep(random.uniform(0.2, 0.5))
-                freed = await free_devices.asyncio_detailed(client=api_client, group=group_id)
-                assert freed.status_code in range(200, 300), devices.content
+    async def test_parallel_device_reservations(self, api_client):
+        reserved = set()
 
-            for test_num in itertools.count():
-                await asyncio.shield(shielded_load_work(test_num))
-                if test_num > 5:
-                    break
+        async def reserve_devices(worker_number: int):
+            for attempt in range(7):
+                test_name = f"test_worker_{worker_number}.{attempt}"
+                response = await capture_devices.asyncio_detailed(
+                    client=api_client, amount=2, need_amount=True, run=test_name, timeout=1200
+                )
+                assert response.status_code == 200, response.content
+                assert response.parsed and response.parsed.group
+                group = response.parsed.group.to_dict()
+                serials = {device["serial"] for device in group["devices"]}
+                try:
+                    assert len(serials) == 2
+                    assert not (reserved & serials)
+                    reserved.update(serials)
+                    await asyncio.sleep(random.uniform(0.2, 0.5))
+                finally:
+                    reserved.difference_update(serials)
+                    freed = await free_devices.asyncio_detailed(client=api_client, group=group["id"])
+                    assert freed.status_code == 200, freed.content
 
-        tasks = [asyncio.create_task(load_work(i)) for i in range(2)]
-        done, pending = await asyncio.wait(tasks, timeout=None, return_when=asyncio.FIRST_EXCEPTION)
-        exceptions = []
-        for coro in done:
-            if exception := coro.exception():
-                exceptions.append(exception)
-        for coro in pending:
-            coro.cancel()
-        raise_multiple(exceptions)
-
+        results = await asyncio.gather(*(reserve_devices(worker) for worker in range(2)), return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     def test_create_connect_delete_autotest_group(self, api_client, random_str):
         # Create autotests group
@@ -96,6 +84,16 @@ class TestAutotestsMethods:
         equal(response.status_code, 200)
         is_(response.parsed.success, True)
         equal(response.parsed.description, 'Deleted (groups)')
+
+    def test_insufficient_devices_does_not_leave_a_reservation(self, api_client, random_str):
+        run_name = f'Test-run-{random_str()}'
+        response = capture_devices.sync_detailed(
+            client=api_client, amount=6, need_amount=True, run=run_name, timeout=600
+        )
+        assert response.status_code == 409, response.content
+        groups = get_groups.sync_detailed(client=api_client)
+        assert groups.status_code == 200 and groups.parsed
+        assert all(group.name != run_name for group in groups.parsed.groups)
 
     @pytest.mark.focus
     @pytest.mark.parametrize("validation", [

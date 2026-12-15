@@ -102,6 +102,32 @@ describe.skipIf(!enabled)('device group updates (real MongoDB)', () => {
         })
     })
 
+    it('prevents competing future bookings by different users from selecting the same device', async() => {
+        const start = new Date(Date.now() + 60_000)
+        const stop = new Date(start.getTime() + 60_000)
+        const emails = ['future-owner-a', 'future-owner-b']
+        await db.users.insertMany(emails.map(email => ({
+            email, groups: {quotas: {allocated: {duration: 60_000}, consumed: {duration: 0}}}
+        })))
+        await db.groups.insertMany(emails.map(id => ({
+            id, class: 'once', state: 'ready', isActive: false, owner: {email: id}, dates: [{start, stop}],
+            devices: [], repetitions: 0, duration: 0, users: [id]
+        })))
+        await devices().insertOne({
+            serial: 'available-serial', present: true, ready: true, status: 3, owner: null,
+            group: {id: 'g1', origin: 'g1', class: 'bookable', lock: false}
+        })
+        const options = {groups: ['g1'], filters: {}, amount: 1, needAmount: true}
+        const results = await Promise.allSettled(emails.map(id => dbapi.addAvailableGroupDevices(id, options)))
+        expect(results.filter(result => result.status === 'fulfilled')).toEqual([
+            expect.objectContaining({value: expect.objectContaining({devices: ['available-serial'], isActive: false})})
+        ])
+        expect(results.filter(result => result.status === 'rejected')).toEqual([
+            {status: 'rejected', reason: 'not enough free devices'}
+        ])
+        expect(await group('available-serial')).toMatchObject({id: 'g1', origin: 'g1'})
+    })
+
     it('retries catalog delivery independently on each gateway after commit', async() => {
         const {followCatalog, catalogTransaction, appendCatalogEvent} = await import('../../../lib/db/catalog-events.js')
         const seen: number[][] = [[], []]
