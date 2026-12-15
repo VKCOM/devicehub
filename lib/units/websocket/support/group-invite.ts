@@ -22,7 +22,7 @@ interface KickUser {
 }
 
 interface StoredDevice {
-    owner?: {email?: string; name?: string} | null
+    owner?: {email?: string; name?: string; sessionId?: string} | null
 }
 
 export interface GroupInviteDeps {
@@ -45,7 +45,9 @@ export const foreignOwner = (device: StoredDevice | null | undefined, user: {ema
 export const createGroupInvite = ({user, loadDevice, loadAdbKeys, join, fail}: GroupInviteDeps) =>
     async(serial: string, responseChannel: string, data: Partial<DeviceGroupRequest> = {}) => {
         try {
-            const owner = foreignOwner(await loadDevice(serial), user)
+            const device = await loadDevice(serial)
+            if (!device) return fail(serial, responseChannel, 'not_found')
+            const owner = foreignOwner(device, user)
             if (owner) {
                 fail(serial, responseChannel, 'busy', {owner: {name: owner.name ?? null}})
                 return
@@ -68,19 +70,24 @@ export interface GroupKickDeps {
     user: KickUser
     adminPrivilege: string
     loadDevice: (serial: string) => Promise<StoredDevice | null | undefined>
-    ungroup: (serial: string, responseChannel: string, requirements: DeviceGroupRequest['requirements']) => Promise<void>
+    ungroup: (serial: string, responseChannel: string, requirements: DeviceGroupRequest['requirements'],
+        expected: {expectedOwner: string; expectedSession: string}) => Promise<void>
     fail: (serial: string, responseChannel: string, data: string) => void
 }
 
 export const createGroupKick = ({user, adminPrivilege, loadDevice, ungroup, fail}: GroupKickDeps) =>
     async(serial: string, responseChannel: string, data: Partial<DeviceGroupRequest> = {}) => {
         try {
-            if (user.privilege !== adminPrivilege && foreignOwner(await loadDevice(serial), user)) {
+            const device = await loadDevice(serial)
+            if (!device) return fail(serial, responseChannel, 'not_found')
+            if (user.privilege !== adminPrivilege && foreignOwner(device, user)) {
                 fail(serial, responseChannel, 'not_owner')
                 return
             }
 
-            await ungroup(serial, responseChannel, data.requirements ?? {})
+            await ungroup(serial, responseChannel, data.requirements ?? {}, {
+                expectedOwner: device.owner?.email ?? '', expectedSession: device.owner?.sessionId ?? ''
+            })
         }
         catch (err: any) {
             fail(serial, responseChannel, err?.message || 'fail')

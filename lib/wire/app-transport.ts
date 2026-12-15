@@ -1,7 +1,7 @@
 //
 // The app-side transport for the ROUTER/DEALER protocol.
 //
-// Every app-side unit (api, websocket, log, groups-engine) connects to the
+// Every app-side unit (api, websocket, log) connects to the
 // proxy over a SINGLE DEALER and does two things:
 //
 //   - sends device-directed commands as [D, providerName, serial, envelope];

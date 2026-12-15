@@ -53,6 +53,7 @@ export const DeviceTable = observer(() => {
 
   const table = useReactTable({
     data: displayData,
+    getRowId: (device, index) => device.serial || `loading-${index}`,
     columns: tableColumns,
     getSortedRowModel: getSortedRowModel(),
     getFilteredRowModel: getFilteredRowModel(),

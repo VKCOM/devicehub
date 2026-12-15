@@ -10,6 +10,11 @@ export class DeviceOwnership {
     private owned = new Set<string>()
     private providers = new Map<string, string>()
 
+    clear(): void {
+        this.owned.clear()
+        this.providers.clear()
+    }
+
     // Take control of a device: mark it owned and remember its provider.
     claim(serial: string, providerName: string): void {
         this.owned.add(serial)

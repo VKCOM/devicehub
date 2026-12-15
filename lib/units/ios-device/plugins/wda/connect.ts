@@ -68,7 +68,7 @@ export default syrup.serial()
             }
         }
 
-        if (options.silent) group.on('leave', () => connector.stop())
+        group.on('leave', () => connector.stop())
         return () => connector.init({
             serial: options.serial,
             deviceType: DEVICE_TYPE.IOS,

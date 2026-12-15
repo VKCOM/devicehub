@@ -2,8 +2,7 @@ import { inject, injectable } from 'inversify'
 import { makeAutoObservable } from 'mobx'
 
 import { socket } from '@/api/socket'
-import { ListDevice } from '@/types/list-device.type'
-import { DeviceTableRow } from '@/types/device-table-row.type'
+
 
 import { throttle } from '@/lib/utils/throttle.util'
 import { queries } from '@/config/queries/query-key-store'
@@ -13,6 +12,7 @@ import { getDeviceState } from '@/lib/utils/get-device-state.util'
 import { isDeviceUsable } from '@/lib/utils/is-device-usable.util'
 import { CONTAINER_IDS } from '@/config/inversify/container-ids'
 
+import type { ListDevice } from '@/types/list-device.type'
 import type { Device } from '@/generated/types'
 import type { QueryObserverResult } from '@tanstack/react-query'
 import type { MobxQueryFactory } from '@/types/mobx-query-factory.type'
@@ -73,24 +73,23 @@ export class DeviceListStore {
     return this.devicesQuery.data?.reduce((accumulator, item) => (item.using ? accumulator + 1 : accumulator), 0)
   }
 
-  private async onDeviceChange({ data: changedData }: DeviceChangeMessage<Partial<Device>>): Promise<void> {
+  private onDeviceChange({ data: changedData }: DeviceChangeMessage<Partial<Device>>): void {
     if (changedData.serial) {
-      this.batchedUpdates[changedData.serial] = changedData
+      this.batchedUpdates[changedData.serial] = { ...this.batchedUpdates[changedData.serial], ...changedData }
     }
 
     this.throttledFlushUpdates()
   }
 
   private flushUpdates(): void {
-    queryClient.setQueryData<DeviceTableRow[]>(queries.devices.list.queryKey, (oldData) => {
-      if (!oldData) return []
+    queryClient.setQueryData<ListDevice[]>(queries.devices.list.queryKey, (oldData) => {
+      if (!oldData) return oldData
 
-      return oldData.map((item): DeviceTableRow => {
+      return oldData.map((item): ListDevice => {
         const updateData = this.batchedUpdates[item.serial]
 
         if (updateData) {
-          /* NOTE: needUpdate determine if the row needs to be rerendered */
-          return { ...item, ...updateData, needUpdate: Date.now() }
+          return { ...item, ...updateData }
         }
 
         return item

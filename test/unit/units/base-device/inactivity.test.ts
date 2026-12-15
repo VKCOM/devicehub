@@ -41,6 +41,19 @@ async function device(silent: boolean, timeout = 1000) {
     return {group, runtime, lease, command}
 }
 
+it('ignores a delayed release after the same user reacquires the device', async() => {
+    const {group} = await device(false)
+    const first = await group.get()
+    group.leave('ungroup_request')
+    group.join(owner, 1000, 'debug', [])
+    const second = await group.get()
+    expect(second.sessionId).not.toEqual(first.sessionId)
+    group.releaseIfCurrent(first.email, first.sessionId)
+    expect(await group.get()).toEqual(second)
+    group.releaseIfCurrent(second.email, second.sessionId)
+    await expect(group.get()).rejects.toThrow()
+})
+
 describe.each([false, true])('shared worker inactivity (silent: %s)', silent => {
     it.each(['ui', 'adb'])('uses one timer, refreshed by %s activity', async source => {
         const h = await device(silent)

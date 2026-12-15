@@ -41,7 +41,7 @@ export const queries = createQueryKeyStore({
     }),
     settings: {
       queryKey: null,
-      queryFn: () => getSettingsDevices({ target: 'user' }),
+      queryFn: () => getSettingsDevices({ target: 'origin' }),
     },
     shell: {
       queryKey: null,
@@ -56,6 +56,12 @@ export const queries = createQueryKeyStore({
       queryFn: () => getAdbRange(),
     },
   },
+  alert: {
+    message: {
+      queryKey: null,
+      queryFn: () => getAlertMessage(),
+    },
+  },
   users: {
     group: {
       queryKey: null,
@@ -64,10 +70,6 @@ export const queries = createQueryKeyStore({
     settings: {
       queryKey: null,
       queryFn: () => getSettingsUsers(),
-    },
-    alertMessage: {
-      queryKey: null,
-      queryFn: () => getAlertMessage(),
     },
     accessTokens: (email: string) => ({
       queryKey: [email],

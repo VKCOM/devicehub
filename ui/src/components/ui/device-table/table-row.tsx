@@ -17,7 +17,7 @@ type TableRowProps = {
   deviceState: DeviceState
   isDataLoaded: boolean
   columnVisibility: VisibilityState
-  needUpdate?: number
+  device: DeviceTableRow
 }
 
 export const TableRow = memo(
@@ -46,7 +46,8 @@ export const TableRow = memo(
     </tr>
   ),
   (prevProps, nextProps) =>
-    prevProps.needUpdate === nextProps.needUpdate &&
+    prevProps.device === nextProps.device &&
+    prevProps.rowSize === nextProps.rowSize &&
     prevProps.deviceState === nextProps.deviceState &&
     prevProps.isDataLoaded === nextProps.isDataLoaded &&
     prevProps.transformValue === nextProps.transformValue &&

@@ -195,19 +195,6 @@ services:
         restart: unless-stopped
         networks:
             devicehub:
-    devicehub-api-groups-engine:
-        build: .
-        image: vkcom/devicehub
-        container_name: devicehub-api-groups-engine
-        env_file:
-            - scripts/variables.env
-        command: stf groups-engine --connect-proxy tcp://devicehub-proxy:7110
-        depends_on:
-            devicehub-migrate:
-                condition: service_completed_successfully
-        restart: unless-stopped
-        networks:
-            devicehub:
     devicehub-provider:
         build: .
         image: vkcom/devicehub

@@ -1333,6 +1333,10 @@ export interface OwnerMessage {
      * @generated from protobuf field: required string group = 3
      */
     group: string;
+    /**
+     * @generated from protobuf field: optional string sessionId = 4
+     */
+    sessionId?: string;
 }
 /**
  * @generated from protobuf message GroupMessage
@@ -1380,6 +1384,14 @@ export interface UngroupMessage {
      * @generated from protobuf field: repeated DeviceRequirement requirements = 2
      */
     requirements: DeviceRequirement[];
+    /**
+     * @generated from protobuf field: optional string expectedOwner = 3
+     */
+    expectedOwner?: string;
+    /**
+     * @generated from protobuf field: optional string expectedSession = 4
+     */
+    expectedSession?: string;
 }
 /**
  * @generated from protobuf message JoinGroupMessage
@@ -7166,7 +7178,8 @@ class OwnerMessage$Type extends MessageType<OwnerMessage> {
         super("OwnerMessage", [
             { no: 1, name: "email", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
             { no: 2, name: "name", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
-            { no: 3, name: "group", kind: "scalar", T: 9 /*ScalarType.STRING*/ }
+            { no: 3, name: "group", kind: "scalar", T: 9 /*ScalarType.STRING*/ },
+            { no: 4, name: "sessionId", kind: "scalar", opt: true, T: 9 /*ScalarType.STRING*/ }
         ]);
     }
     create(value?: PartialMessage<OwnerMessage>): OwnerMessage {
@@ -7192,6 +7205,9 @@ class OwnerMessage$Type extends MessageType<OwnerMessage> {
                 case /* required string group */ 3:
                     message.group = reader.string();
                     break;
+                case /* optional string sessionId */ 4:
+                    message.sessionId = reader.string();
+                    break;
                 default:
                     let u = options.readUnknownField;
                     if (u === "throw")
@@ -7213,6 +7229,9 @@ class OwnerMessage$Type extends MessageType<OwnerMessage> {
         /* required string group = 3; */
         if (message.group !== "")
             writer.tag(3, WireType.LengthDelimited).string(message.group);
+        /* optional string sessionId = 4; */
+        if (message.sessionId !== undefined)
+            writer.tag(4, WireType.LengthDelimited).string(message.sessionId);
         let u = options.writeUnknownFields;
         if (u !== false)
             (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);
@@ -7357,7 +7376,9 @@ export const AutoGroupMessage = new AutoGroupMessage$Type();
 class UngroupMessage$Type extends MessageType<UngroupMessage> {
     constructor() {
         super("UngroupMessage", [
-            { no: 2, name: "requirements", kind: "message", repeat: 2 /*RepeatType.UNPACKED*/, T: () => DeviceRequirement }
+            { no: 2, name: "requirements", kind: "message", repeat: 2 /*RepeatType.UNPACKED*/, T: () => DeviceRequirement },
+            { no: 3, name: "expectedOwner", kind: "scalar", opt: true, T: 9 /*ScalarType.STRING*/ },
+            { no: 4, name: "expectedSession", kind: "scalar", opt: true, T: 9 /*ScalarType.STRING*/ }
         ]);
     }
     create(value?: PartialMessage<UngroupMessage>): UngroupMessage {
@@ -7375,6 +7396,12 @@ class UngroupMessage$Type extends MessageType<UngroupMessage> {
                 case /* repeated DeviceRequirement requirements */ 2:
                     message.requirements.push(DeviceRequirement.internalBinaryRead(reader, reader.uint32(), options));
                     break;
+                case /* optional string expectedOwner */ 3:
+                    message.expectedOwner = reader.string();
+                    break;
+                case /* optional string expectedSession */ 4:
+                    message.expectedSession = reader.string();
+                    break;
                 default:
                     let u = options.readUnknownField;
                     if (u === "throw")
@@ -7390,6 +7417,12 @@ class UngroupMessage$Type extends MessageType<UngroupMessage> {
         /* repeated DeviceRequirement requirements = 2; */
         for (let i = 0; i < message.requirements.length; i++)
             DeviceRequirement.internalBinaryWrite(message.requirements[i], writer.tag(2, WireType.LengthDelimited).fork(), options).join();
+        /* optional string expectedOwner = 3; */
+        if (message.expectedOwner !== undefined)
+            writer.tag(3, WireType.LengthDelimited).string(message.expectedOwner);
+        /* optional string expectedSession = 4; */
+        if (message.expectedSession !== undefined)
+            writer.tag(4, WireType.LengthDelimited).string(message.expectedSession);
         let u = options.writeUnknownFields;
         if (u !== false)
             (u == true ? UnknownFieldHandler.onWrite : u)(this.typeName, message, writer);

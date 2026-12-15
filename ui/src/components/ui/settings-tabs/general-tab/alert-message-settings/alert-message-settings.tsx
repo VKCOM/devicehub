@@ -28,7 +28,11 @@ export const AlertMessageSettings = observer(({ className }: { className: string
   return (
     <ContentCard before={<Icon20InfoCircleOutline />} className={className} title={t('Alert Message')}>
       <FormLayoutGroup>
-        <FormItem top={t('Text')}>
+        <FormItem
+          bottom={settingsService.alertSaveFailed ? t('Something went wrong') : undefined}
+          status={settingsService.alertSaveFailed ? 'error' : undefined}
+          top={t('Text')}
+        >
           <Input
             placeholder='e.g. Site is currently under maintenance'
             value={settingsService.alertMessage.data}

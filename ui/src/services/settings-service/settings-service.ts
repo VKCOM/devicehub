@@ -2,20 +2,20 @@ import { makeAutoObservable, runInAction } from 'mobx'
 import { inject, injectable } from 'inversify'
 
 import { socket } from '@/api/socket'
+import { updateAlertMessage } from '@/api/openstf-api'
 
 import { debounce } from '@/lib/utils/debounce.util'
 import { CONTAINER_IDS } from '@/config/inversify/container-ids'
 import { queryClient } from '@/config/queries/query-client'
 import { queries } from '@/config/queries/query-key-store'
 
-import type { AlertMessage, User } from '@/generated/types'
+import type { AlertMessagePayload } from '@/generated/types'
 import type { MobxQueryFactory } from '@/types/mobx-query-factory.type'
 import type { CurrentUserProfileStore } from '@/store/current-user-profile-store'
-import type { UserSettingsUpdateMessage } from '@/types/user-settings-update-message.type'
 
 const DEFAULT_DATE_FORMAT = 'M/d/yy h:mm:ss a'
 const DEFAULT_EMAIL_SEPARATOR = ','
-const DEFAULT_ALERT_MESSAGE: AlertMessage = {
+const DEFAULT_ALERT_MESSAGE: Required<AlertMessagePayload> = {
   data: '*** This site is currently under maintenance, please wait ***',
   activation: 'False',
   level: 'Critical',
@@ -23,15 +23,18 @@ const DEFAULT_ALERT_MESSAGE: AlertMessage = {
 
 @injectable()
 export class SettingsService {
-  static checkedToText(checked: boolean): string {
-    return checked === true ? 'True' : 'False'
+  static checkedToText(checked: boolean): 'True' | 'False' {
+    return checked ? 'True' : 'False'
   }
   private alertMessageQuery
   private debounceDelay = 250
 
   dateFormat = DEFAULT_DATE_FORMAT
   emailSeparator = DEFAULT_EMAIL_SEPARATOR
-  alertMessage = DEFAULT_ALERT_MESSAGE
+  alertSaveFailed = false
+
+  private pendingAlert: AlertMessagePayload = {}
+  private savingAlert?: AlertMessagePayload
 
   private debouncedAlertMessage = debounce(this.updateAlertMessage, this.debounceDelay)
   private debouncedDateFormat = debounce(this.updateDateFormat, this.debounceDelay)
@@ -44,14 +47,15 @@ export class SettingsService {
     makeAutoObservable(this)
 
     this.updateEmailSeparator = this.updateEmailSeparator.bind(this)
-    this.onUserSettingsUpdate = this.onUserSettingsUpdate.bind(this)
     this.updateDateFormat = this.updateDateFormat.bind(this)
 
-    this.alertMessageQuery = mobxQueryFactory(() => ({ ...queries.users.alertMessage }))
+    this.alertMessageQuery = mobxQueryFactory(() => ({ ...queries.alert.message }))
 
-    this.addUserSettingsUpdateListeners()
+    void this.init()
+  }
 
-    this.init()
+  get alertMessage() {
+    return { ...DEFAULT_ALERT_MESSAGE, ...this.alertMessageQuery.data, ...this.savingAlert, ...this.pendingAlert }
   }
 
   get isAlertMessageActive(): boolean {
@@ -61,7 +65,6 @@ export class SettingsService {
   async init(): Promise<void> {
     const user = await this.currentUserProfileStore.fetch()
     const settings = user?.settings
-    const alertMessage = await this.alertMessageQuery.fetch()
 
     runInAction(() => {
       if (settings?.dateFormat) {
@@ -71,21 +74,7 @@ export class SettingsService {
       if (settings?.emailAddressSeparator) {
         this.emailSeparator = settings.emailAddressSeparator
       }
-
-      if (alertMessage) {
-        this.alertMessage = { ...this.alertMessage, ...alertMessage }
-      }
     })
-  }
-
-  addUserSettingsUpdateListeners(): void {
-    socket.on('user.settings.users.updated', this.onUserSettingsUpdate)
-    socket.on('user.view.users.updated', this.onUserSettingsUpdate)
-  }
-
-  removeUserSettingsUpdateListeners(): void {
-    socket.off('user.settings.users.updated', this.onUserSettingsUpdate)
-    socket.off('user.view.users.updated', this.onUserSettingsUpdate)
   }
 
   setDateFormat(value: string): void {
@@ -100,16 +89,11 @@ export class SettingsService {
     this.debouncedEmailSeparator(value)
   }
 
-  setAlertMessage<T extends keyof AlertMessage>(key: T, data: AlertMessage[T]): void {
-    this.alertMessage[key] = data
+  setAlertMessage<T extends keyof AlertMessagePayload>(key: T, value: AlertMessagePayload[T]): void {
+    this.pendingAlert = { ...this.pendingAlert, [key]: value }
 
-    if (key === 'data') {
-      this.debouncedAlertMessage()
-
-      return
-    }
-
-    this.updateAlertMessage()
+    if (key === 'data') this.debouncedAlertMessage()
+    else void this.updateAlertMessage()
   }
 
   updateLastUsedDevice(value: string): void {
@@ -124,41 +108,43 @@ export class SettingsService {
     this.updateUserSettings({ emailAddressSeparator: value })
   }
 
-  updateAlertMessage(): void {
-    this.updateUserSettings({ alertMessage: this.alertMessage })
+  private async updateAlertMessage(): Promise<void> {
+    if (this.savingAlert || !Object.keys(this.pendingAlert).length) return
+
+    const patch = this.pendingAlert
+    this.savingAlert = patch
+    this.pendingAlert = {}
+    this.alertSaveFailed = false
+
+    const query = { queryKey: queries.alert.message.queryKey, exact: true }
+
+    try {
+      const saved = await updateAlertMessage(patch)
+      await queryClient.cancelQueries(query)
+      queryClient.setQueryData(query.queryKey, saved)
+      void queryClient.invalidateQueries(query)
+    } catch {
+      runInAction(() => {
+        this.alertSaveFailed = true
+      })
+      void queryClient.invalidateQueries(query)
+    } finally {
+      runInAction(() => {
+        this.savingAlert = undefined
+      })
+      void this.updateAlertMessage()
+    }
   }
 
   resetToDefaults(): void {
     socket.emit('user.settings.reset')
 
     this.dateFormat = DEFAULT_DATE_FORMAT
-    this.alertMessage = DEFAULT_ALERT_MESSAGE
     this.emailSeparator = DEFAULT_EMAIL_SEPARATOR
 
-    this.updateUserSettings({
-      dateFormat: DEFAULT_DATE_FORMAT,
-      alertMessage: DEFAULT_ALERT_MESSAGE,
-      emailAddressSeparator: DEFAULT_EMAIL_SEPARATOR,
-    })
-  }
-
-  private onUserSettingsUpdate({ user }: UserSettingsUpdateMessage): void {
-    if (user.settings.alertMessage) {
-      this.alertMessage = user.settings.alertMessage
-    }
-
-    if (user.email === this.currentUserProfileStore.profileQueryResult.data?.email) {
-      queryClient.setQueryData<User>(queries.user.profile.queryKey, (oldData) => {
-        if (!oldData) return oldData
-
-        return {
-          ...oldData,
-          groups: {
-            ...oldData.groups,
-            ...user.groups,
-          },
-        }
-      })
+    if (this.currentUserProfileStore.isAdmin) {
+      this.pendingAlert = { ...DEFAULT_ALERT_MESSAGE }
+      void this.updateAlertMessage()
     }
   }
 
