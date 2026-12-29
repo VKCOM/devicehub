@@ -97,7 +97,25 @@ export function registerCatalogDevice(serial: string, fields: Document) {
     const data = {...fields}
     delete data.group
     return catalogTransaction(async session => {
-        const device = await db.collection<CatalogDevice>('devices').findOneAndUpdate({serial}, {$set: data}, {session, returnDocument: 'after'})
+        // Registration defaults must not destroy a live session on replay.
+        // A real disconnect clears ownership through the conditional expiry.
+        const update = {...data}
+        delete update.bookedBefore
+        const retained: Document = {}
+        for (const field of ['present', 'presenceChangedAt', 'owner', 'usage', 'logs_enabled', 'channel',
+            'ready', 'reverseForwards', 'remoteConnect', 'remoteConnectUrl']) {
+            if (!(field in update)) continue
+            retained[field] = {$cond: ['$present', '$' + field, {$literal: update[field]}]}
+            delete update[field]
+        }
+        // Serial is unique in the catalog. Do not take over another
+        // provider's live row when two emulators use the same serial.
+        const filter = data.provider?.name ? {serial, $or: [
+            {present: {$ne: true}}, {'provider.name': data.provider.name}, {'provider.name': {$exists: false}}
+        ]} : {serial}
+        const device = await db.collection<CatalogDevice>('devices').findOneAndUpdate(filter,
+            [{$set: {...Object.fromEntries(Object.entries(update).map(([k, v]) => [k, {$literal: v}])), ...retained}}],
+            {session, returnDocument: 'after'})
         if (device) {
             await recordPlacements([device], session, false)
             return device

@@ -1,6 +1,6 @@
 import EventEmitter from 'node:events'
 import {spawn} from 'child_process'
-import usb from 'usb-hotplug'
+import {createRequire} from 'node:module'
 
 type IsSimulator = boolean
 
@@ -13,7 +13,7 @@ export default class IOSObserver extends EventEmitter<IOSSimEvents> {
     private readonly APPLE_VENDOR_ID = 1452
 
     private sims = new Set<string>()
-    private usbListenerStarted = false
+    private usb?: typeof import('usb-hotplug')
     listnerInterval: NodeJS.Timeout | undefined
 
     constructor() {
@@ -83,7 +83,10 @@ export default class IOSObserver extends EventEmitter<IOSSimEvents> {
 
     listen = (): void => {
         new Promise(async() => {
-            if (!this.usbListenerStarted) {
+            if (!this.usb) {
+                // The CLI also imports this module in server-only processes.
+                const usb: typeof import('usb-hotplug') = createRequire(import.meta.url)('usb-hotplug')
+                this.usb = usb
                 const currentDevices = usb.listDevices()
                 for (const device of currentDevices) {
                     if (!device.serialNumber
@@ -112,20 +115,17 @@ export default class IOSObserver extends EventEmitter<IOSSimEvents> {
                         this.emit('attached', this.formatUDID(event.serialNumber), false)
                     }
                 })
-
-                this.usbListenerStarted = true
             }
 
             await this.processSimulators()
 
-            this.listnerInterval = setTimeout(this.listen, 2_000)
+            if (this.usb) this.listnerInterval = setTimeout(this.listen, 2_000)
         })
     }
 
     stop(): void {
-        if (this.usbListenerStarted) {
-            usb.stopWatching()
-        }
+        this.usb?.stopWatching()
+        this.usb = undefined
         clearTimeout(this.listnerInterval)
     }
 }

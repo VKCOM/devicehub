@@ -41,10 +41,13 @@ export class GroupService {
       }) as never
 
     if (!socket.connected) {
-      socket.on('connect', invite)
-    } else {
-      invite()
+      socket.once('connect', invite)
+
+      return transactionEndPromise.finally(() => socket.off('connect', invite))
     }
+
+      invite()
+
 
     return transactionEndPromise
   }

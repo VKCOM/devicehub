@@ -50,7 +50,7 @@ export default new (class Lifecycle {
         }
 
         this.ending = true
-        return Promise.all(this.cleanups.map((fn) => fn())).then(() =>
+        return Promise.all([...this.cleanups].map((fn) => fn())).then(() =>
             process.exit(0)
         )
     }
@@ -66,12 +66,16 @@ export default new (class Lifecycle {
         // Publish the fatal presence first (while transport is alive), then
         // release all ordinary resources before exiting.
         Promise.allSettled(this.cleanupsFatal.map((fn) => fn()))
-            .then(() => Promise.allSettled(this.cleanups.map((fn) => fn())))
+            .then(() => Promise.allSettled([...this.cleanups].map((fn) => fn())))
             .then(() => process.exit(1))
     }
 
     observe(cleanupFn: LifecycleObserver) {
         this.cleanups.push(cleanupFn)
+        return () => {
+            const index = this.cleanups.indexOf(cleanupFn)
+            if (index !== -1) this.cleanups.splice(index, 1)
+        }
     }
 
     observeFatal(cleanupFn: LifecycleObserver) {

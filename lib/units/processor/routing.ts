@@ -13,11 +13,11 @@
 //   via 'router' -> down to a device (target = deviceKey);
 //   via 'dealer' -> up to the proxy (no target; the single DEALER link is implicit).
 //
-// The processor never decodes the Envelope body and, when moving a command DOWN
+// This routing layer never decodes the Envelope body. When moving a command DOWN
 // to a device, it does NOT touch the reply-path — the return path to the proxy
 // is carried implicitly by the single DEALER link.
 //
-import {KIND, deviceKey, encodeAnnounce, classifyFrames} from '../../wire/frame.js'
+import {KIND, deviceKey, encodeRoute, classifyFrames} from '../../wire/frame.js'
 
 export interface Send {
     // 'router'  -> down to a device: router.send([target, ...frames]);
@@ -25,40 +25,64 @@ export interface Send {
     // 'consume' -> decode + dispatch locally (dbapi / forward-to-app). The
     //              raw Envelope body is in frames[0]; `sender` is the device
     //              routing identity so a reply can be addressed back to it.
-    // 'init'    -> the proxy's one-shot startup handoff; frames[0] is the
-    //              proxy's start timestamp as a decimal string.
-    via: 'router' | 'dealer' | 'consume' | 'init'
+    via: 'router' | 'dealer' | 'consume' | 'sync' | 'forget' | 'lookup'
     target?: Buffer
     sender?: Buffer
     frames: Buffer[]
 }
 
 export class ProcessorRouting {
-    // The set of providerNames this processor owns. The proxy routes a device
-    // command here only after learning this ownership via an ANNOUNCE, so the
-    // processor must (re)announce every known provider whenever its DEALER link
-    // to the proxy (re)connects — otherwise a restarted proxy has an empty table.
-    private providers = new Set<string>()
+    // A restore is provisional. The first subsequent heartbeat confirms the
+    // route, so a replay from an old processor cannot win over a live device.
+    private devices = new Map<string, {silent: boolean; confirm: boolean; dirty: boolean; token: Buffer}>()
+    private sequence = 0
 
-    // Record that this processor owns a providerName (learned from a device
-    // introduction). Idempotent. Returns true only when the provider was newly
-    // learned, so the caller can announce it to the proxy exactly once instead
-    // of on every device introduction.
-    learnProvider(providerName: string): boolean {
-        if (this.providers.has(providerName)) {
-            return false
+    learn(key: string, silent: boolean) {
+        const current = this.devices.get(key)
+        if (current && current.silent === silent) {
+            if (!current.confirm) return
+            current.confirm = false
+            return current.token
         }
-        this.providers.add(providerName)
+        const token = Buffer.from(String(++this.sequence))
+        this.devices.set(key, {silent, confirm: false, dirty: !silent, token})
+        return token
+    }
+
+    // Collapse any number of hints into one check on new worker activity.
+    takeInvalidation(key: string) {
+        const route = this.devices.get(key)
+        if (!route?.dirty) return false
+        route.dirty = false
         return true
     }
 
-    // One ANNOUNCE frame per known provider, to be sent up the DEALER link on
-    // (re)connect. [A, providerName]
-    announceFrames(): Send[] {
-        return [...this.providers].map(providerName => ({
-            via: 'dealer' as const,
-            frames: encodeAnnounce(providerName),
-        }))
+    has(key: string) {
+        return this.devices.has(key)
+    }
+
+    forget(key: string) {
+        const route = this.devices.get(key)
+        if (route) this.devices.delete(key)
+        return route?.token
+    }
+
+    snapshot() {
+        // Capture the boundary before HELLO is queued. A newly learned path
+        // already has a live announcement and needs no restore or confirmation.
+        return this.restore(this.sequence)
+    }
+
+    private *restore(boundary: number) {
+        for (const [key, entry] of this.devices) {
+            if (Number(entry.token.toString()) > boundary) continue
+            entry.confirm = true
+            yield encodeRoute(key, entry.silent, entry.token, true)
+        }
+    }
+
+    clear() {
+        this.devices.clear()
     }
 
     // Route a message arriving from the proxy (over the DEALER). Framing is
@@ -70,10 +94,19 @@ export class ProcessorRouting {
         switch (kind) {
             case KIND.DEVICE:
                 return this.routeDeviceDown(message)
-            case KIND.INIT:
-                // [I, startedAt] — surface the timestamp frame for the glue to
-                // parse and act on. Arrives at most once per proxy lifetime.
-                return [{via: 'init', frames: message.slice(1)}]
+            case KIND.LOOKUP:
+                return message.length === 3 ? [{via: 'lookup', frames: message}] : []
+            case KIND.INVALIDATE:
+            case KIND.WITHDRAW: {
+                if (message.length !== 3) return []
+                const route = this.devices.get(message[1].toString())
+                if (!route?.token.equals(message[2])) return []
+                if (kind === KIND.WITHDRAW) return [{via: 'forget', frames: message}]
+                if (!route.silent) route.dirty = true
+                return []
+            }
+            case KIND.SYNC:
+                return [{via: 'sync', frames: message}]
             default:
                 return []
         }

@@ -7,6 +7,7 @@ import {followCatalog} from '../../db/catalog-events.js'
 import {registerDeviceCommands, type DeviceCommands} from './support/device-command-handlers.js'
 import {SilentDeviceDispatcher} from './support/silent-device-dispatcher.js'
 import {registerSilentNamespace} from './support/silent-session.js'
+import {randomUUID} from 'node:crypto'
 import http from 'http'
 import _ from 'lodash'
 import {Adb} from '@u4/adbkit'
@@ -90,7 +91,7 @@ export default (async (options: Options) => {
 
     // One DEALER to the proxy. AppTransport wraps it; TransactionManager owns
     // request/reply correlation with optional progress streaming.
-    const dealer = new DealerSocket({probeRouter: true})
+    const dealer = new DealerSocket({routingId: randomUUID(), probeRouter: true})
     try {
         await Promise.all(options.endpoints.proxy.map((endpoint) =>
             srv.resolve(endpoint).then((records) =>
@@ -130,12 +131,12 @@ export default (async (options: Options) => {
         const emails = [...new Set(socketEmails.values())]
         return db.client.withSession({snapshot: true}, async session => {
             const devices = serials.length ? await db.devices.find({serial: {$in: serials}},
-                {session, readPreference: 'primary', projection: {serial: 1, 'group.id': 1, 'group.origin': 1, 'owner.email': 1, 'owner.sessionId': 1}}).toArray() : []
+                {session, readPreference: 'primary', projection: {serial: 1, present: 1, 'group.id': 1, 'group.origin': 1, 'owner.email': 1, 'owner.sessionId': 1}}).toArray() : []
             const users = await db.users.find({email: {$in: emails}},
                 {session, readPreference: 'primary', projection: {email: 1, privilege: 1, 'groups.subscribed': 1}}).toArray()
             return {
                 devices: new Map(devices.map(d => [d.serial, {current: d.group?.id, origin: d.group?.origin,
-                    owner: d.owner?.email, sessionId: d.owner?.sessionId}])),
+                    owner: d.owner?.email, sessionId: d.owner?.sessionId, present: d.present}])),
                 viewers: new Map(users.map(u => [u.email, {admin: u.privilege === apiutil.ADMIN,
                     groups: new Set<string>(u.groups?.subscribed)}]))
             }
@@ -214,7 +215,11 @@ export default (async (options: Options) => {
         .handler()
 
     transport.on('broadcast', (body: Buffer) => route('', body))
-    transport.registerBroadcast()
+    // Socket.IO can stay up while the upstream subscription is gone.
+    // Share the ownership read between tabs during each recovery.
+    type OwnershipReads = Map<string, ReturnType<typeof dbapi.loadUserDevices>>
+    transport.on('subscribed', () => hub.dispatch('DevicesResync', '', new Map()))
+    transport.registerBroadcast(true)
 
     io.use(cookieSession({
         name: options.ssid,
@@ -239,11 +244,13 @@ export default (async (options: Options) => {
         // JoinGroupMessage broadcast, which the device won't re-send if it's
         // already in the group).
         let ownershipVersion = 0
-        const refreshOwnership = async() => {
+        const refreshOwnership = async(reads?: OwnershipReads) => {
             const version = ++ownershipVersion
             ownership.clear()
             try {
-                const devices = await dbapi.loadUserDevices(user.email)
+                const read = reads?.get(user.email) ?? dbapi.loadUserDevices(user.email)
+                reads?.set(user.email, read)
+                const devices = await read
                 if (version !== ownershipVersion || !socket.connected) return
                 for (const device of devices) {
                     if (device.provider?.name) ownership.claim(device.serial, device.provider.name)
@@ -365,6 +372,10 @@ export default (async (options: Options) => {
                 }
             },
             DeviceOwnerChanged: () => void refreshOwnership(),
+            DevicesResync: (_ch: string, reads: OwnershipReads) => {
+                void refreshOwnership(reads)
+                socket.emit('device.resync')
+            },
             CatalogGroups: () => socket.emit('catalog.groupsChanged'),
             CatalogTeams: () => socket.emit('catalog.teamsChanged'),
             CatalogAlert: () => socket.emit('catalog.alertChanged'),
@@ -407,7 +418,6 @@ export default (async (options: Options) => {
                         serial: message.serial,
                         present: true,
                         provider: message.provider,
-                        owner: null,
                         status: message.status,
                         ready: false,
                         reverseForwards: []
@@ -420,7 +430,6 @@ export default (async (options: Options) => {
                     data: {
                         serial: message.serial,
                         channel: message.channel,
-                        owner: null,
                         ready: true,
                         reverseForwards: [],
                     }

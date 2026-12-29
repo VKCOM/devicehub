@@ -146,6 +146,14 @@ describe('RouterSocket / DealerSocket', () => {
         expect(got[0].toString()).toBe('pong')
     })
 
+    it('does not block flush behind a full native queue when the peer is unavailable', async () => {
+        const dealer = new DealerSocket().connect('inproc://absent-peer')
+        open.push(dealer)
+        const results = await Promise.allSettled(Array.from({length: 2500}, () => dealer.send([Buffer.from('test')])))
+        await dealer.flush()
+        expect(results.some(result => result.status === 'rejected' && result.reason.code === 'EAGAIN')).toBe(true)
+    })
+
     it('serialises concurrent sends without loss or error', async () => {
         // Reproduces "Socket is busy writing" from production: logcat fires
         // transport.send() for every entry without awaiting. zeromq v6 rejects

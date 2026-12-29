@@ -33,11 +33,8 @@ import {trackModuleReadyness} from './readyness.js'
 import wireutil from '../../wire/util.js'
 import transport from '../base-device/support/transport.js'
 import adb from './support/adb.js'
-import router from '../base-device/support/router.js'
 import {
-    DeviceAbsentMessage,
     DeviceIntroductionMessage,
-    DeviceRegisteredMessage,
     ProviderMessage
 } from "../../wire/wire.js";
 
@@ -45,9 +42,8 @@ export default (function(options: any) {
     return syrup.serial()
         .dependency(transport)
         .dependency(adb)
-        .dependency(router)
         .dependency(trackModuleReadyness('solo', solo))
-        .define(async(options, transport, adb, router, solo) => {
+        .define(async(options, transport, adb, solo) => {
             logger.setGlobalIdentifier(options.serial)
             const log = logger.createLogger('device')
             log.info('Preparing device')
@@ -58,42 +54,15 @@ export default (function(options: any) {
             const providerName = options.provider ?? os.hostname()
             const type = await adb.getDevice(options.serial).getState()
 
-            let registerListener: ((...args: any[]) => void) | null = null
-            const waitRegister = Promise.race([
-                new Promise(resolve =>
-                    router.on(DeviceRegisteredMessage, registerListener = (...args: any[]) => resolve(args))
-                ),
-                new Promise((_, reject) =>
-                    setTimeout(() => reject(`Registration for device ${options.serial} failed`), 15000))
-            ])
-
-            transport?.send([
-                wireutil.global,
-                wireutil.pack(DeviceIntroductionMessage, {
-                    serial: options.serial,
-                    // @ts-ignore
-                    status: wireutil.toDeviceStatus(type),
-                    provider: ProviderMessage.create({
-                        channel: solo.channel,
-                        name: providerName
-                    }),
-                    silent: options.silent,
-                    groupId: options.groupId
-                })
-            ])
-
-            await waitRegister
-            router.removeListener(DeviceRegisteredMessage, registerListener!)
-            registerListener = null
-
-            lifecycle.observeFatal(() => {
-                transport.send([
-                    wireutil.global,
-                    wireutil.pack(DeviceAbsentMessage, {
-                        serial: options.serial,
-                        presenceChangedAt: Date.now()
-                    })
-                ])
+            await transport.register(DeviceIntroductionMessage, {
+                serial: options.serial,
+                status: wireutil.toDeviceStatus(type === 'emulator' ? 'device' : type),
+                provider: ProviderMessage.create({
+                    channel: solo.channel,
+                    name: providerName
+                }),
+                silent: options.silent,
+                groupId: options.groupId
             })
 
             return syrup.serial()

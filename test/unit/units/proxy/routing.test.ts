@@ -11,7 +11,7 @@ const str = (frames: Buffer[]) => frames.map(b => b.toString())
 describe('ProxyRouting: device-directed (D)', () => {
     it('routes a D message to the processor owning the providerName, pushing the sender onto the reply-path', () => {
         const routing = new ProxyRouting()
-        routing.announceProvider('provider-a', Buffer.from('processor-1'))
+        routing.route(f('processor-1', KIND.ANNOUNCE, 'provider-a'))
 
         // api (identity "api-1") sends: [api-1, D, provider-a, serial-1, body]
         const inbound = f('api-1', KIND.DEVICE, 'provider-a', 'serial-1', 'body')
@@ -23,6 +23,19 @@ describe('ProxyRouting: device-directed (D)', () => {
         // reply-path gains the sender (api-1) just before the body
         expect(str(sends[0].frames))
             .toEqual([KIND.DEVICE, 'provider-a', 'serial-1', 'api-1', 'body'])
+    })
+
+    it('prefers an exact address and retains the matched binding for failed sends', () => {
+        const routing = new ProxyRouting()
+        routing.route(f('old', KIND.ANNOUNCE, 'farm'))
+        routing.route(f('p1', KIND.ANNOUNCE, 'farm\0a', 'n', '1'))
+        routing.route(f('p2', KIND.ANNOUNCE, 'farm\0b', 's', '2'))
+        const send = (key: string) => routing.route(f('api', KIND.DEVICE, 'farm', key, 'payload'))[0]
+        expect(send('a').target.toString()).toBe('p1')
+        expect(send('b').target.toString()).toBe('p2')
+        expect(send('b').binding).toEqual({key: 'farm\0b', token: Buffer.from('2')})
+        expect(send('c').target.toString()).toBe('old')
+        expect(routing.route(f('api', KIND.DEVICE, 'farm', 'bad'))).toEqual([])
     })
 
     it('drops a D message for an unknown provider (no processor yet)', () => {
@@ -116,125 +129,20 @@ describe('ProxyRouting: control plane over the wire', () => {
     })
 })
 
-describe('ProxyRouting: one-shot startup INIT', () => {
-    it('answers the FIRST HELLO with [I, startedAt] addressed to that processor', () => {
-        const routing = new ProxyRouting(1700000000123)
-
-        const sends = routing.route(f('processor-1', KIND.HELLO))
-
-        expect(sends).toHaveLength(1)
-        expect(sends[0].target.toString()).toBe('processor-1')
-        expect(str(sends[0].frames)).toEqual([KIND.INIT, '1700000000123'])
-    })
-
-    it('sends INIT to exactly one processor, ignoring every later HELLO', () => {
-        const routing = new ProxyRouting(1700000000123)
-
-        expect(routing.route(f('processor-1', KIND.HELLO))).toHaveLength(1)
-        // a second, later-replicated processor gets nothing
-        expect(routing.route(f('processor-2', KIND.HELLO))).toEqual([])
-        // and neither does the first one if it says hello again
-        expect(routing.route(f('processor-1', KIND.HELLO))).toEqual([])
-    })
-
-    it('elects the FIRST processor even when many replicas hello in a burst', () => {
-        const routing = new ProxyRouting(1700000000123)
-        const replicas = ['processor-1', 'processor-2', 'processor-3', 'processor-4', 'processor-5']
-
-        const elected = replicas.flatMap(id => routing.route(f(id, KIND.HELLO)))
-
-        expect(elected).toHaveLength(1)
-        expect(elected[0].target.toString()).toBe('processor-1')
-    })
-
-    it('stays latched across an arbitrary number of later hellos', () => {
-        const routing = new ProxyRouting(1700000000123)
-        routing.route(f('processor-1', KIND.HELLO))
-
-        for (let i = 0; i < 100; i++) {
-            expect(routing.route(f(`processor-${i}`, KIND.HELLO))).toEqual([])
-        }
-    })
-
-    it('does not disturb normal routing: HELLO is not a provider announcement', () => {
-        const routing = new ProxyRouting(1700000000123)
-        routing.route(f('processor-1', KIND.HELLO))
-
-        // HELLO carries no providerName, so nothing is routable yet
-        expect(routing.route(f('api-1', KIND.DEVICE, 'provider-a', 'serial-1', 'body'))).toEqual([])
-
-        // the separate ANNOUNCE is still what builds the provider table
-        routing.route(f('processor-1', KIND.ANNOUNCE, 'provider-a'))
-        const sends = routing.route(f('api-1', KIND.DEVICE, 'provider-a', 'serial-1', 'body'))
-        expect(sends[0].target.toString()).toBe('processor-1')
-    })
-
-    it('elects on HELLO only — an ANNOUNCE must never trigger the INIT', () => {
-        // This is the whole point of a separate HELLO: ANNOUNCE arrives on every
-        // newly learned provider, so electing on it would be ambiguous.
-        const routing = new ProxyRouting(1700000000123)
-
-        expect(routing.route(f('processor-1', KIND.ANNOUNCE, 'provider-a'))).toEqual([])
-        expect(routing.route(f('processor-1', KIND.ANNOUNCE, 'provider-b'))).toEqual([])
-
-        // the election is still available for the real HELLO
-        expect(routing.route(f('processor-1', KIND.HELLO))).toHaveLength(1)
-    })
-
-    it('does not let an app-side SUBSCRIBE consume the election', () => {
-        const routing = new ProxyRouting(1700000000123)
-
-        expect(routing.route(f('websocket-1', KIND.SUBSCRIBE_BROADCAST))).toEqual([])
-
-        const sends = routing.route(f('processor-1', KIND.HELLO))
-        expect(sends[0].target.toString()).toBe('processor-1')
-    })
-
-    it('reports the timestamp it was constructed with, not the time of the hello', () => {
-        // The INIT must carry the PROXY START time. If it carried "now", a
-        // long-running proxy would look younger than a freshly booted processor
-        // and the reconciliation sweep would never run.
-        const startedAt = 1600000000000
-        const routing = new ProxyRouting(startedAt)
-
-        const sends = routing.route(f('processor-1', KIND.HELLO))
-
-        expect(sends[0].frames[1].toString()).toBe(String(startedAt))
-    })
-
-    it('defaults startedAt to construction time when not supplied', () => {
-        const before = Date.now()
+describe('device route control frames', () => {
+    it('addresses withdrawals and invalidations to the exact binding', () => {
         const routing = new ProxyRouting()
-        const after = Date.now()
-
-        const sends = routing.route(f('processor-1', KIND.HELLO))
-        const startedAt = Number(sends[0].frames[1].toString())
-
-        expect(startedAt).toBeGreaterThanOrEqual(before)
-        expect(startedAt).toBeLessThanOrEqual(after)
-    })
-
-    it('gives a fresh proxy instance its own election (per-proxy-lifetime, not global)', () => {
-        // Modelling a proxy restart: a new ProxyRouting is a new lifetime, so the
-        // one-shot budget resets and the processor that reconnects gets an INIT.
-        const first = new ProxyRouting(1000)
-        first.route(f('processor-1', KIND.HELLO))
-        expect(first.route(f('processor-1', KIND.HELLO))).toEqual([])
-
-        const restarted = new ProxyRouting(2000)
-        const sends = restarted.route(f('processor-1', KIND.HELLO))
-
-        expect(sends).toHaveLength(1)
-        expect(str(sends[0].frames)).toEqual([KIND.INIT, '2000'])
-    })
-
-    it('keeps HELLO out of the broadcast fan-out', () => {
-        const routing = new ProxyRouting(1700000000123)
-        routing.route(f('websocket-1', KIND.SUBSCRIBE_BROADCAST))
-
-        const sends = routing.route(f('processor-1', KIND.HELLO))
-
-        // addressed to the processor that said hello, NOT to the subscribers
-        expect(sends.map(s => s.target.toString())).toEqual(['processor-1'])
+        const key = 'farm\0serial'
+        routing.route(f('a', KIND.ANNOUNCE, key, 'n', '1'))
+        const [old] = routing.route(f('b', KIND.ANNOUNCE, key, 'n', '1'))
+        expect(old.target.toString()).toBe('a')
+        expect(str(old.frames)).toEqual([KIND.WITHDRAW, key, '1'])
+        routing.route(f('a', KIND.ANNOUNCE, key, 'n', '2'))
+        routing.route(f('a', ...str(old.frames)))
+        const [hint] = routing.route(f('b', KIND.INVALIDATE, key))
+        expect(hint.target.toString()).toBe('a')
+        expect(str(hint.frames)).toEqual([KIND.INVALIDATE, key, '2'])
+        routing.route(f('a', KIND.WITHDRAW, key, '2'))
+        expect(routing.route(f('b', KIND.INVALIDATE, key))).toEqual([])
     })
 })

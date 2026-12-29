@@ -7,51 +7,28 @@
 //   [ senderId, kind, ...rest, body ]
 //
 // where kind (frame 1) drives the decision:
-//   D  device-directed  -> forward to the processor owning the providerName,
+//   D  command          -> forward to the advertised destination,
 //                          pushing the sender onto the reply-path;
 //   R  reply            -> pop the top reply-path id and send there;
 //   B  broadcast-to-app -> fan out to registered broadcast receivers.
 //
 // The proxy never decodes the Envelope body.
 //
-import {KIND, pushReplyPath, popReplyPath, classifyFrames, encodeInit} from '../../wire/frame.js'
+import {KIND, pushReplyPath, popReplyPath, classifyFrames, encodeWithdraw, commandAddresses} from '../../wire/frame.js'
+import {RouteTable} from './routes.js'
 
 export interface Send {
     target: Buffer
     frames: Buffer[]
+    binding?: {key: string; token: Buffer}
 }
 
 export class ProxyRouting {
-    // providerName -> processor routing id
-    private providers = new Map<string, Buffer>()
-
     // Explicitly-registered broadcast receivers (websocket, log), keyed by hex
     // of the routing id so lookups/removals are by value, not reference.
     private broadcastReceivers = new Map<string, Buffer>()
 
-    // Whether the one-shot startup INIT has been handed out. Latched on the
-    // FIRST inbound HELLO and never reset, so exactly one processor per proxy
-    // lifetime is elected to run the presence reconciliation sweep.
-    private initSent = false
-
-    // `startedAt` is this proxy's start time, sent verbatim in the INIT. It is
-    // taken at construction (i.e. at proxy unit startup) so the unit itself has
-    // nothing extra to wire up; tests can pin it explicitly.
-    constructor(private startedAt: number = Date.now()) {}
-
-    // A processor announces which providerName it owns.
-    announceProvider(providerName: string, processorId: Buffer) {
-        this.providers.set(providerName, processorId)
-    }
-
-    // Forget every provider owned by a processor (e.g. it disconnected).
-    forgetProcessor(processorId: Buffer) {
-        for (const [name, id] of this.providers) {
-            if (id.equals(processorId)) {
-                this.providers.delete(name)
-            }
-        }
-    }
+    constructor(private routes = new RouteTable()) {}
 
     registerBroadcastReceiver(routingId: Buffer) {
         this.broadcastReceivers.set(routingId.toString('hex'), routingId)
@@ -63,48 +40,69 @@ export class ProxyRouting {
 
     // Decide the outbound sends for one inbound multipart. Frame 0 is the
     // sender routing id (added by the ROUTER).
-    route(inbound: Buffer[]): Send[] {
+    route(inbound: Buffer[], onMissing?: (key: string, frames: Buffer[]) => void): Send[] {
         // The proxy is a ROUTER: frame 0 is the sender identity.
         const {sender, kind, message} = classifyFrames(inbound, {routerPrepended: true})
         const senderId = sender!
 
+        const addresses = commandAddresses(kind, message)
+        if (addresses) {
+            for (const key of addresses) {
+                const route = this.routes.get(key)
+                if (route) return [{
+                    target: route.path.id,
+                    binding: {key, token: route.token},
+                    frames: pushReplyPath(message, senderId),
+                }]
+            }
+            if (addresses.length) onMissing?.(addresses[0], inbound)
+            return []
+        }
+
         switch (kind) {
-            case KIND.DEVICE:
-                return this.routeDevice(senderId, message)
             case KIND.REPLY:
                 return this.routeReply(message)
             case KIND.BROADCAST:
                 return this.routeBroadcast(message)
+            case KIND.SYNC:
+                this.routes.synchronized(senderId)
+                return []
+            case KIND.WITHDRAW:
+                if (message.length === 3) this.routes.withdraw(senderId, message[1].toString(), message[2])
+                return []
+            case KIND.INVALIDATE: {
+                if (message.length !== 2) return []
+                const key = message[1].toString()
+                const route = this.routes.get(key)
+                return route ? [{target: route.path.id, frames: [...message, route.token], binding: {key, token: route.token}}] : []
+            }
+            case KIND.RESTORE:
             case KIND.ANNOUNCE:
-                // [A, providerName] — the sender owns this provider.
-                this.announceProvider(message[1].toString(), senderId)
+                if (message.length === 4) {
+                    const key = message[1].toString()
+                    const previous = this.routes.announce(senderId, key, kind === KIND.RESTORE, message[3])
+                    // Let the previous sender discard its superseded path.
+                    return previous ? [{target: previous.path.id, frames: encodeWithdraw(key, previous.token)}] : []
+                }
+                // Short, unversioned announcements use the sender's identity.
+                if (message.length === 2 && kind === KIND.ANNOUNCE) {
+                    this.routes.announce(senderId, message[1].toString(), false, senderId)
+                }
                 return []
             case KIND.SUBSCRIBE_BROADCAST:
                 // [S] — the sender wants broadcast-to-app events.
                 this.registerBroadcastReceiver(senderId)
-                return []
+                // Echo a subscription nonce after installing the receiver.
+                return message.length === 2 ? [{target: senderId, frames: message}] : []
             case KIND.HELLO:
-                // [H] — a processor has connected. The first one to say hello
-                // gets the startup INIT; everyone after it gets nothing. HELLO
-                // is sent once per processor, so this is not a hot path.
-                return this.routeHello(senderId)
+                if (message[1]?.toString() === 'routes') this.routes.hello(senderId)
+                return []
             default:
                 return []
         }
     }
 
-    // Elect the first processor to connect and hand it the startup INIT. The
-    // INIT carries our start timestamp; the processor decides from it whether it
-    // outlived us and therefore owes a presence reconciliation sweep.
-    private routeHello(senderId: Buffer): Send[] {
-        if (this.initSent) {
-            return []
-        }
-        this.initSent = true
-        return [{target: senderId, frames: encodeInit(this.startedAt)}]
-    }
-
-    private routeBroadcast(message: Buffer[]): Send[] {
+    routeBroadcast(message: Buffer[]): Send[] {
         return [...this.broadcastReceivers.values()].map(target => ({
             target,
             frames: message,
@@ -119,18 +117,5 @@ export class ProxyRouting {
             return []
         }
         return [{target: popped.routingId, frames: popped.frames}]
-    }
-
-    private routeDevice(senderId: Buffer, message: Buffer[]): Send[] {
-        // message = [D, providerName, serial, ...replyPath, body]
-        const providerName = message[1].toString()
-        const processorId = this.providers.get(providerName)
-        if (!processorId) {
-            return []
-        }
-        return [{
-            target: processorId,
-            frames: pushReplyPath(message, senderId),
-        }]
     }
 }

@@ -1,6 +1,7 @@
 import logger from '../../util/logger.js'
 import lifecycle from '../../util/lifecycle.js'
-import srv from '../../util/srv.js'
+import {processorEndpoint} from '../base-device/support/processor-endpoint.js'
+import {deviceKey} from '../../wire/frame.js'
 import {ChildProcess} from 'node:child_process'
 import ADBObserver, {ADBDevice, isOnline} from './ADBObserver.js'
 import {ProcessManager, ResourcePool} from '../../util/ProcessManager.js'
@@ -23,9 +24,6 @@ export interface Options {
     killTimeout: number
     deviceType: string
     endpoints: {
-        // processor ROUTER endpoint(s) — resolved once at startup via SRV
-        // weighted selection. The winning URL is passed to every forked device
-        // so all devices under this provider share one processor.
         processor: string[]
     }
     filter: (serial: string) => boolean
@@ -39,6 +37,7 @@ export interface Options {
         /* How long an established remote device may stay offline or without a ready worker */
         recoveryTimeoutMs?: number
     } | null
+    publishPorts?: (provider: string, serial: string, screen: number, connect: number) => Promise<() => Promise<void>>
 }
 
 export interface Provider {
@@ -60,26 +59,6 @@ export default async (options: Options): Promise<Provider | undefined> => {
         lifecycle.fatal()
     }
 
-    // Resolve all endpoints, flatten records, pick first via srv.attempt.
-    // Failover between records works only with srv+tcp:// (DNS-level selection).
-    // Plain tcp:// always resolves to one record — ZMQ handles reconnects itself.
-    // All forked devices get the same URL — one processor per provider.
-    let selectedProcessorEndpoint: string
-    try {
-        const allRecords = (
-            await Promise.all(options.endpoints.processor.map(e => srv.resolve(e)))
-        ).flat()
-        selectedProcessorEndpoint = await srv.attempt(allRecords, (record) => {
-            log.info('Provider "%s": devices will connect to processor "%s"', options.name, record.url)
-            return record.url
-        })
-    }
-    catch (err: any) {
-        log.fatal('Unable to resolve processor endpoint: %s', err?.message || err)
-        lifecycle.fatal()
-        return undefined
-    }
-
     // To make sure that we always bind the same type of service to the same
     // port, we must ensure that we allocate ports in fixed groups.
     options.ports = options.ports.slice(0, options.ports.length - options.ports.length % RESOURCE_ALLOCATION_COUNT)
@@ -88,9 +67,12 @@ export default async (options: Options): Promise<Provider | undefined> => {
     const portPool = new ResourcePool<number>(options.ports)
 
     const processManager = new ProcessManager<ADBDevice, number>({
+        prepare: options.publishPorts && ((id, [screen, connect]) => options.publishPorts!(options.name, id, screen, connect)),
         spawn: (id, context, resources) => {
             log.info('Spawning device process "%s" with ports [%s]', id, resources.join(', '))
-            return options.fork(id, resources, selectedProcessorEndpoint, remoteDevices.forkOverrides(id))
+
+            const endpoint = processorEndpoint(options.endpoints.processor, deviceKey(options.name, id))
+            return options.fork(id, resources, endpoint, remoteDevices.forkOverrides(id))
         },
         onReady: (id) => {
             log.info('Device process "%s" is ready', id)
@@ -194,33 +176,19 @@ export default async (options: Options): Promise<Provider | undefined> => {
         }
     }
 
-    const startDeviceWork = async(device: ADBDevice, restart = false) => {
-        if (!processManager.has(device.serial)) return stats(false)
-
-        const managedProcess = processManager.get(device.serial)
-        if (!managedProcess) return
-
-        if (restart) {
-            log.warn('Trying to start device again, delay 10 sec [%s]', device.serial)
-            await new Promise(r => setTimeout(r, BASE_DELAY))
+    let stopping: Promise<void> | undefined
+    const startDeviceWork = async(device: ADBDevice) => {
+        const managed = processManager.get(device.serial)
+        if (!managed) return stats(false)
+        while (processManager.get(device.serial) === managed && !stopping) {
+            // The update handler starts it again once adb reports it back.
+            if (tracker.getDevice(device.serial)?.type !== 'device') return stats(false)
+            log.info('Starting work for device "%s"', device.serial)
+            if (await processManager.start(device.serial)) return stats()
+            if (processManager.get(device.serial) !== managed || stopping) return
+            log.warn('Retrying device "%s" in 10 seconds', device.serial)
+            await new Promise(resolve => setTimeout(resolve, BASE_DELAY).unref())
         }
-
-        // Not usable (any more): the 'update' handler starts it once adb reports it back
-        if (tracker.getDevice(device.serial)?.type !== 'device') {
-            log.info('Device "%s" is not ready in adb, waiting for it', device.serial)
-            return stats(false)
-        }
-
-        log.info('Starting work for device "%s"', device.serial)
-
-        const started = await processManager.start(device.serial)
-
-        if (!started) {
-            log.error('Failed to start device process [%s]', device.serial)
-            return startDeviceWork(device, true)
-        }
-
-        stats()
     }
 
     // Track and manage devices
@@ -423,6 +391,7 @@ export default async (options: Options): Promise<Provider | undefined> => {
     }
 
     const shutdown = async() => {
+        unobserve?.()
         // Clear timers
         clearTimeout(statsTimer)
 
@@ -437,13 +406,12 @@ export default async (options: Options): Promise<Provider | undefined> => {
     }
 
     // Both the lifecycle and the caller may ask; shut down once
-    let stopping: Promise<void> | undefined
     const stop = () => {
         stopping ??= shutdown()
         return stopping
     }
 
-    lifecycle.observe(stop)
+    const unobserve = lifecycle.observe(stop)
 
     return {stop}
 }

@@ -24,6 +24,7 @@ function groupByPriority(records: SrvRecord[]) {
 }
 function shuffleWeighted(records: SrvRecord[]) {
     function pick(records: SrvRecord[], sum: number): SrvRecord[] {
+        if (!sum) return _.shuffle(records)
         const rand = Math.random() * sum
         let counter = 0
         for (let i = 0, l = records.length; i < l; ++i) {

@@ -8,8 +8,6 @@ import {
     encodeEvent,
     encodeReply,
     encodeAnnounce,
-    encodeHello,
-    encodeInit,
     encodeBroadcast,
     pushReplyPath,
     popReplyPath,
@@ -75,71 +73,12 @@ describe('encodeAnnounce', () => {
     })
 })
 
-describe('encodeHello', () => {
-    it('produces a bodyless [H]', () => {
-        expect(encodeHello().map(f => f.toString())).toEqual([KIND.HELLO])
-    })
-
-    it('carries no payload at all — it is pure identification', () => {
-        expect(encodeHello()).toHaveLength(1)
-    })
-
-    it('is classified as HELLO once a ROUTER prepends the sender identity', () => {
-        const inbound = [Buffer.from('processor-1'), ...encodeHello()]
-        const {sender, kind, message} = classifyFrames(inbound, {routerPrepended: true})
-
-        expect(sender!.toString()).toBe('processor-1')
-        expect(kind).toBe(KIND.HELLO)
-        expect(message.map(f => f.toString())).toEqual([KIND.HELLO])
-    })
-})
-
-describe('encodeInit', () => {
-    it('produces [I, startedAt] with the timestamp as a decimal string', () => {
-        expect(encodeInit(1700000000123).map(f => f.toString()))
-            .toEqual([KIND.INIT, '1700000000123'])
-    })
-
-    it('round-trips a Date.now()-shaped timestamp without precision loss', () => {
-        // epoch millis exceed 2^32, so a naive 4-byte encoding would truncate.
-        const now = 1764250000999
-        const [, ts] = encodeInit(now)
-
-        expect(Number(ts.toString())).toBe(now)
-    })
-
-    it('never emits exponential notation for realistic timestamps', () => {
-        const [, ts] = encodeInit(Date.now())
-
-        expect(ts.toString()).toMatch(/^\d+$/)
-    })
-
-    it('is classified as INIT off a DEALER, with the timestamp as the tail frame', () => {
-        // The processor reads this off its DEALER, so no identity is prepended.
-        const {sender, kind, message} = classifyFrames(encodeInit(42), {routerPrepended: false})
-
-        expect(sender).toBeNull()
-        expect(kind).toBe(KIND.INIT)
-        expect(message.slice(1).map(f => f.toString())).toEqual(['42'])
-    })
-})
-
 describe('control-plane kinds are mutually distinct', () => {
     it('gives every kind its own single-character tag', () => {
         const kinds = Object.values(KIND)
 
         expect(new Set(kinds).size).toBe(kinds.length)
         expect(kinds.every(k => k.length === 1)).toBe(true)
-    })
-
-    it('does not collide HELLO/INIT with the pre-existing kinds', () => {
-        // A regression guard: reusing a letter would silently reroute traffic.
-        expect(KIND.HELLO).not.toBe(KIND.ANNOUNCE)
-        expect(KIND.HELLO).not.toBe(KIND.SUBSCRIBE_BROADCAST)
-        expect(KIND.INIT).not.toBe(KIND.DEVICE)
-        expect(KIND.INIT).not.toBe(KIND.REPLY)
-        expect(KIND.INIT).not.toBe(KIND.EVENT)
-        expect(KIND.INIT).not.toBe(KIND.BROADCAST)
     })
 })
 

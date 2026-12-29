@@ -27,113 +27,33 @@ describe('ProcessorRouting: device-directed down (from proxy DEALER)', () => {
         expect(str(sends[0].frames)).toEqual([KIND.DEVICE, 'provider-a', 'serial-1', 'api-1', 'body'])
     })
 
-    it('surfaces the proxy INIT timestamp for the startup presence sweep', () => {
+    it('only accepts sync requests and withdrawals from the proxy', () => {
         const routing = new ProcessorRouting()
-
-        const sends = routing.routeFromProxy(f(KIND.INIT, '1700000000123'))
-
-        expect(sends).toHaveLength(1)
-        expect(sends[0].via).toBe('init')
-        expect(sends[0].target).toBeUndefined()
-        expect(str(sends[0].frames)).toEqual(['1700000000123'])
-    })
-
-    it('never mistakes an INIT for a device command', () => {
-        const routing = new ProcessorRouting()
-
-        const sends = routing.routeFromProxy(f(KIND.INIT, '1700000000123'))
-
-        // an 'init' must not be pushed at a device: frames[1]/[2] of an INIT are
-        // not providerName/serial, so a mis-tag would address a bogus deviceKey.
-        expect(sends.every(s => s.via !== 'router')).toBe(true)
-    })
-
-    it('does not forward an INIT back up to the proxy', () => {
-        const routing = new ProcessorRouting()
-
-        const sends = routing.routeFromProxy(f(KIND.INIT, '1'))
-
-        expect(sends.every(s => s.via !== 'dealer')).toBe(true)
-    })
-
-    it('leaves the timestamp frame verbatim for the glue to parse', () => {
-        const routing = new ProcessorRouting()
-
-        // routing must not coerce, validate or reformat — that is the unit's job.
-        expect(str(routing.routeFromProxy(f(KIND.INIT, 'not-a-number'))[0].frames))
-            .toEqual(['not-a-number'])
-        expect(str(routing.routeFromProxy(f(KIND.INIT, ''))[0].frames)).toEqual([''])
-    })
-
-    it('ignores an INIT arriving from a DEVICE (wrong direction)', () => {
-        const routing = new ProcessorRouting()
-        const devId = deviceKey('provider-a', 'serial-1')
-
-        // Devices only ever speak R or E; an I from below is silently dropped.
-        expect(routing.routeFromDevice(f(devId, KIND.INIT, '123'))).toEqual([])
-    })
-
-    it('ignores a HELLO arriving from the proxy (wrong direction)', () => {
-        const routing = new ProcessorRouting()
-
-        // HELLO is processor->proxy only; it must never be interpreted inbound.
-        expect(routing.routeFromProxy(f(KIND.HELLO))).toEqual([])
-    })
-
-    it('does not learn a provider as a side effect of an INIT', () => {
-        const routing = new ProcessorRouting()
-
-        routing.routeFromProxy(f(KIND.INIT, '1700000000123'))
-
-        expect(routing.announceFrames()).toEqual([])
-    })
-
-    it('still routes a normal device command after an INIT', () => {
-        const routing = new ProcessorRouting()
-        routing.routeFromProxy(f(KIND.INIT, '1700000000123'))
-
-        const sends = routing.routeFromProxy(f(KIND.DEVICE, 'provider-a', 'serial-1', 'api-1', 'body'))
-
-        expect(sends[0].via).toBe('router')
-        expect(sends[0].target!.toString()).toBe(deviceKey('provider-a', 'serial-1'))
+        expect(routing.routeFromProxy(f(KIND.SYNC))[0].via).toBe('sync')
+        expect(routing.routeFromProxy(f(KIND.WITHDRAW, 'p\0d'))).toEqual([])
+        for (const kind of [KIND.HELLO, KIND.INVALIDATE]) expect(routing.routeFromProxy(f(kind))).toEqual([])
+        for (const kind of [KIND.SYNC, KIND.WITHDRAW, KIND.INVALIDATE]) {
+            expect(routing.routeFromDevice(f('p\0d', kind))).toEqual([])
+        }
     })
 })
 
-describe('ProcessorRouting: learnProvider announces exactly once per provider', () => {
-    it('reports true only on the first sighting, so heartbeats do not re-announce', () => {
+describe('ProcessorRouting: device paths', () => {
+    it('sends only transitions, forgets expired devices and confirms once after replay', () => {
         const routing = new ProcessorRouting()
-
-        // Truthy repeat would spam the proxy with redundant ANNOUNCE frames.
-        expect(routing.learnProvider('provider-a')).toBe(true)
-        expect(routing.learnProvider('provider-a')).toBe(false)
-        expect(routing.learnProvider('provider-a')).toBe(false)
-    })
-
-    it('tracks each provider independently', () => {
-        const routing = new ProcessorRouting()
-
-        expect(routing.learnProvider('provider-a')).toBe(true)
-        expect(routing.learnProvider('provider-b')).toBe(true)
-        expect(routing.learnProvider('provider-a')).toBe(false)
-        expect(routing.learnProvider('provider-b')).toBe(false)
-    })
-
-    it('keeps every learned provider in the bulk re-announce (proxy restart path)', () => {
-        // This bulk replay repairs a restarted proxy's empty routing table.
-        const routing = new ProcessorRouting()
-        routing.learnProvider('provider-a')
-        routing.learnProvider('provider-b')
-        routing.learnProvider('provider-a')
-
-        expect(routing.announceFrames().map(s => str(s.frames)).sort())
-            .toEqual([[KIND.ANNOUNCE, 'provider-a'], [KIND.ANNOUNCE, 'provider-b']])
-    })
-
-    it('re-announces idempotently: the bulk replay can be run repeatedly', () => {
-        const routing = new ProcessorRouting()
-        routing.learnProvider('provider-a')
-
-        expect(routing.announceFrames()).toEqual(routing.announceFrames())
+        const key = deviceKey('p', 'a'), other = deviceKey('p', 'b')
+        expect([...routing.snapshot()]).toEqual([])
+        expect(routing.learn(key, false)).toEqual(Buffer.from('1'))
+        for (let i = 0; i < 10000; i++) expect(routing.learn(key, false)).toBeUndefined()
+        expect(routing.learn(other, true)).toEqual(Buffer.from('2'))
+        expect([...routing.snapshot()].map(str)).toEqual([[KIND.RESTORE, key, 'n', '1'], [KIND.RESTORE, other, 's', '2']])
+        expect(routing.learn(key, false)).toEqual(Buffer.from('1'))
+        expect(routing.learn(key, false)).toBeUndefined()
+        expect(routing.forget(key)).toEqual(Buffer.from('1'))
+        expect(routing.forget(key)).toBeUndefined()
+        expect([...routing.snapshot()].map(str)).toEqual([[KIND.RESTORE, other, 's', '2']])
+        routing.clear()
+        expect([...routing.snapshot()]).toEqual([])
     })
 })
 
@@ -183,24 +103,18 @@ describe('ProcessorRouting: device event (from device ROUTER)', () => {
     })
 })
 
-describe('ProcessorRouting: announce providers up to the proxy', () => {
-    it('emits one ANNOUNCE frame per learned provider (for (re)connect)', () => {
-        const routing = new ProcessorRouting()
-        routing.learnProvider('provider-a')
-        routing.learnProvider('provider-b')
-        // learning the same provider twice must not duplicate the announce
-        routing.learnProvider('provider-a')
-
-        const sends = routing.announceFrames()
-
-        expect(sends.every(s => s.via === 'dealer')).toBe(true)
-        expect(sends.every(s => s.target === undefined)).toBe(true)
-        expect(sends.map(s => str(s.frames)).sort())
-            .toEqual([[KIND.ANNOUNCE, 'provider-a'], [KIND.ANNOUNCE, 'provider-b']])
-    })
-
-    it('has nothing to announce before any provider is learned', () => {
-        const routing = new ProcessorRouting()
-        expect(routing.announceFrames()).toEqual([])
-    })
+it('ignores stale control frames after a quick return and coalesces current hints', () => {
+    const routing = new ProcessorRouting()
+    const key = deviceKey('farm', 'serial')
+    const old = routing.learn(key, false)!
+    routing.forget(key)
+    const current = routing.learn(key, false)!
+    expect(routing.takeInvalidation(key)).toBe(true)
+    expect(routing.routeFromProxy(f(KIND.WITHDRAW, key, old.toString()))).toEqual([])
+    routing.routeFromProxy(f(KIND.INVALIDATE, key, old.toString()))
+    expect(routing.takeInvalidation(key)).toBe(false)
+    for (let i = 0; i < 100; i++) routing.routeFromProxy(f(KIND.INVALIDATE, key, current.toString()))
+    expect(routing.takeInvalidation(key)).toBe(true)
+    expect(routing.takeInvalidation(key)).toBe(false)
+    expect(routing.routeFromProxy(f(KIND.WITHDRAW, key, current.toString()))[0].via).toBe('forget')
 })

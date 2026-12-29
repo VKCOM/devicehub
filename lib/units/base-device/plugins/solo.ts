@@ -28,7 +28,7 @@ export default syrup.serial()
                     wireutil.pack(DeviceReadyMessage, {
                         serial: options.serial,
                         channel
-                    })
+                    }, transport.instanceId)
                 ])
             }
         }

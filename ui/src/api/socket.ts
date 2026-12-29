@@ -37,6 +37,9 @@ socket.on('connect', () => {
   refreshAlert()
 })
 socket.on('device.accessChanged', refreshAccess)
+socket.on('device.resync', () => {
+  void queryClient.invalidateQueries({ queryKey: queries.devices._def })
+})
 socket.on('catalog.groupsChanged', () => {
   void queryClient.invalidateQueries({ queryKey: queries.groups._def })
   void queryClient.invalidateQueries({ queryKey: queries.group._def })

@@ -24,7 +24,7 @@ export async function processRelease(job: DeviceRelease, txmanager: Pick<Transac
     if (!reply.success) throw new Error(reply.data || 'Ungroup failed')
 }
 
-export async function startDeviceReleases(txmanager: TransactionManager) {
+export async function startDeviceReleases(txmanager: Pick<TransactionManager, 'runTransaction'>) {
     const jobs = releaseJobs()
     await jobs.createIndex({due: 1})
     let stopped = false
