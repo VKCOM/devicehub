@@ -17,8 +17,7 @@
 
 // The composite routing key. Device serials are NOT globally unique (emulators
 // share e.g. "emulator-5554"), but (providerName, serial) is unique
-// cluster-wide because a provider and all its devices are pinned to one
-// processor and serials are unique within a single provider/host.
+// even if workers use different processors.
 //
 // NUL is used as the separator because it cannot appear in a providerName or
 // serial.
@@ -39,24 +38,19 @@ export const KIND = {
     // broadcast/proxy topology.
     EVENT: 'E',
     // Control plane (unit <-> proxy), no Envelope body:
-    // ANNOUNCE: processor tells the proxy it owns a providerName.
+    // ANNOUNCE carries one device key. RESTORE is a reconnect hint and cannot
+    // replace a route learned from a live worker. WITHDRAW is conditional on sender.
+    RESTORE: 'T',
+    WITHDRAW: 'W',
+    INVALIDATE: 'V',
+    LOOKUP: 'Q',
+    SYNC: 'Y',
     ANNOUNCE: 'A',
     // SUBSCRIBE_BROADCAST: a unit (websocket, log) registers to receive
     // broadcast-to-app events.
     SUBSCRIBE_BROADCAST: 'S',
-    // HELLO: a processor identifies itself to the proxy exactly once, right
-    // after its DEALER connects. Its ONLY purpose is to let the proxy tell a
-    // processor apart from an app-side unit (api, websocket) so it can pick the
-    // first processor to connect and hand it the startup INIT below. It is not
-    // a heartbeat and is never repeated — the provider table is still built
-    // from ANNOUNCE.
+    // A two-frame HELLO starts a route snapshot.
     HELLO: 'H',
-    // INIT: the proxy's reply to the FIRST HELLO of its lifetime, carrying the
-    // proxy's own start timestamp. The receiving processor compares it against
-    // its own start time to decide whether it outlived the proxy and therefore
-    // owns the startup presence reconciliation sweep. Sent to exactly one
-    // processor, exactly once per proxy lifetime.
-    INIT: 'I',
 } as const
 
 // Correlation ids are minted as `txn_<uuid>` by the transaction manager and
@@ -80,7 +74,6 @@ const KIND_R = Buffer.from(KIND.REPLY)
 const KIND_B = Buffer.from(KIND.BROADCAST)
 const KIND_A = Buffer.from(KIND.ANNOUNCE)
 const KIND_H = Buffer.from(KIND.HELLO)
-const KIND_I = Buffer.from(KIND.INIT)
 // Reusable empty selector buffer for the common BROADCAST_ALL case.
 const SELECTOR_ALL = Buffer.from(BROADCAST_ALL)
 
@@ -98,6 +91,18 @@ export const encodeDeviceFrame = (
     envelope,
 ]
 
+// Keep the multipart D header compatible with existing workers. Only the
+// wire codec knows its layout. Exact bindings take priority over the short
+// address advertised by older processors in a two-frame ANNOUNCE.
+export const commandAddresses = (kind: string, message: Frames): string[] | undefined => {
+    if (kind !== KIND.DEVICE) return
+    if (message.length < 4) return []
+    const provider = message[1].toString()
+    const serial = message[2].toString()
+    if (!provider || !serial || provider.includes(KEY_SEPARATOR) || serial.includes(KEY_SEPARATOR)) return []
+    return [deviceKey(provider, serial), provider]
+}
+
 // A device-originated event for its processor: ["E", envelope]. The device
 // never addresses the app directly; the processor consumes or forwards.
 export const encodeEvent = (envelope: Buffer): Frames => [
@@ -112,24 +117,29 @@ export const encodeReply = (replyPath: Frames, envelope: Buffer): Frames => [
     envelope,
 ]
 
-// A control-plane announce (processor -> proxy): ["A", providerName].
+const KIND_T = Buffer.from(KIND.RESTORE)
+const KIND_W = Buffer.from(KIND.WITHDRAW)
+const KIND_Y = Buffer.from(KIND.SYNC)
+const SILENT = Buffer.from('s')
+const NORMAL = Buffer.from('n')
+const KIND_V = Buffer.from(KIND.INVALIDATE)
+const KIND_Q = Buffer.from(KIND.LOOKUP)
+
+export const encodeRoute = (key: string, silent: boolean, token: Buffer, restore = false): Frames =>
+    [restore ? KIND_T : KIND_A, Buffer.from(key), silent ? SILENT : NORMAL, token]
+
+export const encodeWithdraw = (key: string, token: Buffer): Frames => [KIND_W, Buffer.from(key), token]
+
+export const encodeInvalidate = (key: string): Frames => [KIND_V, Buffer.from(key)]
+export const encodeLookup = (key: string): Frames => [KIND_Q, Buffer.from(key)]
+
+export const encodeSync = (): Frames => [KIND_Y]
+export const encodeProcessorHello = (): Frames => [KIND_H, Buffer.from('routes')]
+
+// Legacy control frames for older processors.
 export const encodeAnnounce = (providerName: string): Frames => [
     KIND_A,
     Buffer.from(providerName),
-]
-
-// A one-shot processor->proxy identification frame: ["H"]. Sent once per
-// processor lifetime, immediately after the DEALER connects.
-export const encodeHello = (): Frames => [
-    KIND_H,
-]
-
-// The proxy's one-shot startup handoff: ["I", startedAt]. startedAt is the
-// proxy's process start time as decimal epoch-millis — a plain string frame,
-// because the proxy/processor control plane carries no Envelope body.
-export const encodeInit = (startedAt: number): Frames => [
-    KIND_I,
-    Buffer.from(String(startedAt)),
 ]
 
 // A broadcast-to-app message: ["B", selector, envelope]. The selector defaults

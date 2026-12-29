@@ -38,7 +38,7 @@ export default syrup.serial()
 
         const os = options.deviceInfo?.os_version?.split(' ')
 
-        transport.send([
+        const publish = () => transport.send([
             wireutil.global,
             wireutil.pack(InitializeIosDeviceState, {
                 serial: options.serial,
@@ -56,7 +56,7 @@ export default syrup.serial()
                     service: {hasAPNS: true},
                     marketName
                 })
-            })
+            }, transport.instanceId)
         ])
 
 
@@ -109,4 +109,5 @@ export default syrup.serial()
                 })
             ])
         })
+        return publish
     })

@@ -25,7 +25,8 @@ class TTLSet extends EventEmitter {
     static SILENT = 1
 
     constructor(
-        private ttl = 30_000
+        private ttl = 30_000,
+        private now = () => Date.now()
     ) {
         super()
     }
@@ -39,7 +40,7 @@ class TTLSet extends EventEmitter {
             ? this.remove(existing)!
             : this.create(value, flags)
 
-        item.time = time || Date.now()
+        item.time = time || this.now()
 
         // Append at the tail: the list must stay ordered oldest-first, because
         // check() only ever walks it from the head and stops at the first live
@@ -63,6 +64,10 @@ class TTLSet extends EventEmitter {
 
     stop() {
         clearTimeout(this.timer!)
+        this.timer = null
+        this.head = this.tail = null
+        this.mapping.clear()
+        this.nextExpiry = Infinity
     }
 
     // Only arm a new timer when the new head expiry is EARLIER than the one
@@ -77,7 +82,7 @@ class TTLSet extends EventEmitter {
         if (nextDue < this.nextExpiry) {
             clearTimeout(this.timer!)
             this.nextExpiry = nextDue
-            const delay = Math.max(0, nextDue - Date.now())
+            const delay = Math.max(0, nextDue - this.now())
             this.timer = setTimeout(() => {
                 this.nextExpiry = Infinity
                 this.check()
@@ -86,10 +91,10 @@ class TTLSet extends EventEmitter {
     }
 
     private check() {
-        const now = Date.now()
+        const now = this.now()
         let item: TTLItem | null
         while ((item = this.head)) {
-            if (now - item.time > this.ttl) {
+            if (now - item.time >= this.ttl) {
                 this._drop(item, 0)
             }
             else {

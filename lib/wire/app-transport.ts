@@ -88,6 +88,8 @@ export class AppWire {
 export class AppTransport extends EventEmitter {
     private wire = new AppWire()
     private subscribed = false
+    private subscription = 0
+    private retry?: NodeJS.Timeout
 
     constructor(private dealer: DealerSocket) {
         super()
@@ -108,6 +110,14 @@ export class AppTransport extends EventEmitter {
     }
 
     private onFrames(frames: Buffer[]) {
+        if (frames.length === 2 && frames[0].toString() === KIND.SUBSCRIBE_BROADCAST) {
+            if (this.retry && frames[1].toString() === String(this.subscription)) {
+                clearTimeout(this.retry)
+                this.retry = undefined
+                this.emit('subscribed')
+            }
+            return
+        }
         const inbound = this.wire.classifyInbound(frames)
         if (!inbound) {
             return
@@ -121,16 +131,24 @@ export class AppTransport extends EventEmitter {
     }
 
     // Register once as a broadcast receiver. Idempotent.
-    registerBroadcast() {
+    registerBroadcast(confirm = false) {
         if (this.subscribed) {
             return
         }
         this.subscribed = true
+        if (confirm) this.subscription = 1
         this.sendSubscribe()
     }
 
     private sendSubscribe() {
-        this.dealer.send(this.wire.encodeSubscribe()).catch((err: any) =>
+        const frames = this.wire.encodeSubscribe()
+        if (this.subscription) {
+            frames.push(Buffer.from(String(++this.subscription)))
+            clearTimeout(this.retry)
+            this.retry = setTimeout(() => this.sendSubscribe(), 1000)
+            this.retry.unref()
+        }
+        this.dealer.send(frames).catch((err: any) =>
             log.warn('Broadcast registration failed: %s', err?.message))
     }
 
@@ -153,6 +171,9 @@ export class AppTransport extends EventEmitter {
     }
 
     close() {
+        this.subscribed = false
+        clearTimeout(this.retry)
+        this.retry = undefined
         this.removeAllListeners()
         return this.dealer.close()
     }

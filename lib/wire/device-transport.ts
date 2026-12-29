@@ -26,6 +26,8 @@
 // is dropped.
 //
 import {EventEmitter} from 'events'
+import {randomUUID} from 'node:crypto'
+import type {MessageType} from '@protobuf-ts/runtime'
 import {InactivityMonitor} from '../util/inactivity-monitor.js'
 import logger from '../util/logger.js'
 import type {DealerSocket} from '../util/zmqsocket.js'
@@ -37,6 +39,8 @@ import {
     ReleaseSilentDevice,
     SilentDeviceSnapshot,
     DeviceRegisteredMessage,
+    DeviceAbsentMessage,
+    DevicePresentMessage,
     ProbeMessage,
     GroupMessage,
     UngroupMessage
@@ -165,6 +169,8 @@ export class DeviceTransport extends EventEmitter {
     private wire: DeviceWire
     private sweepTimer?: NodeJS.Timeout
     private closed = false
+    private registration?: {serial: string; instance: string; finish: (error?: Error) => void}
+    private worker?: {serial: string; instance: string}
 
     constructor(
         private dealer: DealerSocket,
@@ -198,6 +204,39 @@ export class DeviceTransport extends EventEmitter {
         this.sweepTimer.unref?.()
     }
 
+    // Use the existing correlation channel only for lifecycle messages.
+    // Reconnecting an already registered worker must not replay initial state.
+    register<T extends {serial: string}>(type: MessageType<T>, message: T) {
+        if (this.registration || this.worker || this.closed) throw new Error('Invalid registration state')
+        const instance = randomUUID()
+        const {serial} = message
+        return new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => finish(new Error('Registration timed out for ' + serial)), 15000)
+            const finish = (error?: Error) => {
+                clearTimeout(timer)
+                this.registration = undefined
+                if (error) return reject(error)
+                this.worker = {serial, instance}
+                resolve()
+            }
+            this.registration = {serial, instance, finish}
+            this.send([wireutil.global, wireutil.pack(type, message, instance)])
+        })
+    }
+
+    // Reuse the registration nonce for startup events which can arrive late.
+    // Regular telemetry and the cached heartbeat do not need a new payload.
+    get instanceId() {
+        return this.worker?.instance
+    }
+
+    reconnect() {
+        if (this.worker && !this.silent) {
+            const {serial, instance} = this.worker
+            this.send([wireutil.global, wireutil.pack(DevicePresentMessage, {serial}, instance)])
+        }
+    }
+
     private onFrames(frames: Buffer[]) {
         // probeRouter/empty keepalive frames — ignore.
         if (!frames.length || (frames.length === 1 && frames[0].length === 0)) {
@@ -208,6 +247,13 @@ export class DeviceTransport extends EventEmitter {
         if (kind === KIND.DEVICE) {
             const {channel, envelope} = this.wire.receiveCommand(frames)
             const decoded = Envelope.fromBinary(envelope)
+            if (this.registration && frames.length === 4 && decoded.message && Any.contains(decoded.message, DeviceRegisteredMessage)) {
+                const pending = this.registration
+                if (channel === pending.instance && Any.unpack(decoded.message, DeviceRegisteredMessage).serial === pending.serial) {
+                    pending.finish()
+                }
+                return
+            }
             if (decoded.message && Any.contains(decoded.message, DescribeSilentDevice)) {
                 void this.handleSilent(channel, decoded)
                 return
@@ -308,6 +354,12 @@ export class DeviceTransport extends EventEmitter {
             return
         }
 
+        this.registration?.finish(new Error('Transport closed during registration'))
+        if (this.worker) {
+            const {serial, instance} = this.worker
+            this.worker = undefined
+            this.send([wireutil.global, wireutil.pack(DeviceAbsentMessage, {serial}, instance)])
+        }
         try {
             await this.silent?.close()
         }

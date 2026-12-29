@@ -2,7 +2,7 @@
 // processor: the mediator between the proxy (app side) and the devices.
 //
 // Transport:
-//   - a DEALER connected to the proxy (stable routingId = the processor name);
+//   - a DEALER with a process-scoped identity, independent of the log name;
 //   - a ROUTER bound for devices/providers.
 //
 // Framing differs per input:
@@ -17,7 +17,7 @@
 // Pure routing decisions live in ProcessorRouting; presence lives in
 // PresenceTracker; this unit is the ZMQ I/O glue plus the ported dbapi handlers.
 //
-import Promise from 'bluebird'
+import {randomUUID} from 'node:crypto'
 import {MessageType} from '@protobuf-ts/runtime'
 import logger from '../../util/logger.js'
 import wire from '../../wire/index.js'
@@ -30,11 +30,14 @@ import UserModel from '../../db/models/user/index.js'
 import DeviceModel from '../../db/models/device/index.js'
 import {defaultStore as introductionStore, saveIntroducedDevice} from './device-introduction.js'
 import {RouterSocket, DealerSocket} from '../../util/zmqsocket.js'
-import {encodeDeviceFrame, encodeAnnounce, encodeBroadcast, encodeHello, deviceKey} from '../../wire/frame.js'
+import {encodeDeviceFrame, encodeRoute, encodeBroadcast, encodeProcessorHello, encodeSync,
+    encodeWithdraw, encodeLookup, encodeInvalidate, deviceKey} from '../../wire/frame.js'
 import {Envelope} from '../../wire/wire.js'
 import {Any} from '../../wire/google/protobuf/any.js'
 import {ProcessorRouting} from './routing.js'
-import {PresenceTracker, type PresenceEvent} from './presence.js'
+import {PresenceTracker} from './presence.js'
+import {CatalogPresence, type PresenceStore} from './catalog-presence.js'
+import {shareDeadlines} from './deadlines.js'
 import {SilentDevices} from './silent-devices.js'
 import {
     DeviceHeartbeatMessage,
@@ -90,7 +93,9 @@ interface Options {
         proxy: string[]
         // ROUTER bind address for devices/providers.
         deviceRouter: string
+        presence?: string[]
     }
+    store?: PresenceStore
     heartbeatTimeout: number
     publicIp: string
 }
@@ -98,26 +103,11 @@ interface Options {
 // wireutil.pack/envelope return a Uint8Array; the ZMQ layer wants Buffer.
 const buf = (u: Uint8Array): Buffer => Buffer.from(u)
 
-const _deviceKeyCache = new Map<string, {providerName: string; serial: string}>()
-
-const parseDeviceKey = (identity: Buffer, remember = true): {providerName: string; serial: string} => {
-    const s = identity.toString()
-    const cached = _deviceKeyCache.get(s)
-    if (cached) {
-        return cached
-    }
-    const sep = s.indexOf('\u0000')
-    const parsed = sep < 0
-        ? {providerName: '', serial: s}
-        : {providerName: s.slice(0, sep), serial: s.slice(sep + 1)}
-    if (remember) _deviceKeyCache.set(s, parsed)
-    return parsed
+const parseDeviceKey = (identity: Buffer) => {
+    const key = identity.toString()
+    const sep = key.indexOf('\u0000')
+    return {providerName: key.slice(0, Math.max(0, sep)), serial: key.slice(sep + 1)}
 }
-
-const dropDeviceKey = (identity: Buffer) => {
-    _deviceKeyCache.delete(identity.toString())
-}
-
 
 export default db.ensureConnectivity(async(options: Options) => {
     const log = logger.createLogger('processor')
@@ -125,20 +115,11 @@ export default db.ensureConnectivity(async(options: Options) => {
         logger.setGlobalIdentifier(options.name)
     }
 
-    await db.connect()
-
+    if (options.endpoints.proxy.length !== 1) throw new Error('Expected exactly one proxy endpoint')
+    if (!Number.isSafeInteger(options.heartbeatTimeout) || options.heartbeatTimeout <= 0 ||
+        options.heartbeatTimeout > 2_147_483_647) throw new Error('Invalid heartbeat timeout')
     const routing = new ProcessorRouting()
-    const presence = new PresenceTracker(options.heartbeatTimeout)
-
-    // Processor boot time. Used to identify device presence records that predate
-    // this instance — candidates for the startup reconciliation sweep.
-    const startedAt = Date.now()
-
-    // deviceKeys seeded by the startup sweep. On expiry, re-verified against
-    // Mongo before marking absent — another processor may have adopted them.
-    // Removed on the first real heartbeat, promoting the device to the normal
-    // TTL path.
-    const sweptKeys = new Set<string>()
+    const presence = new PresenceTracker(options.heartbeatTimeout, () => performance.now())
 
     // ROUTER (bind) — devices and providers connect here.
     const deviceRouter = new RouterSocket()
@@ -146,40 +127,66 @@ export default db.ensureConnectivity(async(options: Options) => {
     log.info('processor device ROUTER listening on %s', options.endpoints.deviceRouter)
 
     // DEALER (connect) — the single link up to the proxy.
-    const proxyDealer = new DealerSocket({routingId: options.name, probeRouter: true})
-    await Promise.all(options.endpoints.proxy.map(async(endpoint: string) => {
-        try {
-            return await srv.resolve(endpoint).then((records) =>
-                srv.attempt(records, (record) => {
-                    log.info('Proxy dealer connected to "%s"', record.url)
-                    proxyDealer.connect(record.url)
-                    return true
-                })
-            )
-        }
-        catch (err: any) {
-            log.fatal('Unable to connect to proxy endpoint %s', err?.message)
-            lifecycle.fatal()
-        }
-    }))
-
-    // (Re)announce every known provider up to the proxy. Providers are otherwise
-    // announced once each, when first learned — NOT on every heartbeat — so this
-    // bulk re-announce is what a restarted proxy relies on to relearn them.
-    const announce = () => {
-        for (const send of routing.announceFrames()) {
-            proxyDealer.send(send.frames).catch((err: any) =>
-                log.warn('Announce failed: %s', err?.message))
-        }
+    // Reconnects retain their routes, a restarted process cannot inherit them.
+    const routingId = randomUUID()
+    const proxyDealer = new DealerSocket({routingId, probeRouter: true})
+    try {
+        const records = await srv.resolve(options.endpoints.proxy[0])
+        await srv.attempt(records, record => {
+            proxyDealer.connect(record.url)
+            log.info('Connecting proxy dealer to "%s"', record.url)
+            return true
+        })
+    }
+    catch (err) {
+        await deviceRouter.close()
+        await proxyDealer.close()
+        throw err
     }
 
-    // Identify ourselves to the proxy as a processor, exactly once. This is the
-    // only way the proxy can tell a processor apart from an app-side unit, so it
-    // can elect the first processor to connect and hand it the startup INIT. It
-    // carries no state and is never repeated.
-    const hello = () => {
-        proxyDealer.send(encodeHello()).catch((err: any) =>
-            log.warn('Hello to proxy failed: %s', err?.message))
+    let needsSync = false
+    let retrySync: NodeJS.Timeout | undefined
+    const control = (frames: Buffer[]) => proxyDealer.send(frames).catch((err: Error) => {
+        if (stopped || needsSync) return
+        log.warn('Control message failed, will retry snapshot: %s', err.message)
+        needsSync = true
+        retrySync = setTimeout(synchronize, 1000)
+        retrySync.unref()
+    })
+    const hello = encodeProcessorHello()
+    let syncing = false
+    let resync = false
+    let stopped = false
+    const synchronize = async () => {
+        if (syncing) {
+            resync = true
+            return
+        }
+        syncing = true
+        do {
+            resync = false
+            clearTimeout(retrySync)
+            needsSync = false
+            const snapshot = routing.snapshot()
+            await control(hello)
+            for (const frames of snapshot) {
+                if (stopped || resync || needsSync) break
+                await control(frames)
+            }
+            if (!stopped && !resync && !needsSync) await control(encodeSync())
+        } while (!stopped && resync)
+        syncing = false
+    }
+    const announce = (key: string, silent: boolean) => {
+        const token = routing.learn(key, silent)
+        if (!token) return
+        if (!silent) silentDevices.forget(key)
+        control(encodeRoute(key, silent, token))
+    }
+    const withdraw = (key: string) => {
+        const token = routing.forget(key)
+        if (token) control(encodeWithdraw(key, token))
+        return token
     }
 
     // Send a protocol message DOWN to a device by its routing identity.
@@ -190,7 +197,7 @@ export default db.ensureConnectivity(async(options: Options) => {
     // EMPTY reply-path (there is no app node waiting for a reply). The
     // (providerName, serial) are derived from the routing identity (deviceKey).
     const sendToDevice = (identity: Buffer, envelope: Uint8Array) => {
-        const {providerName, serial} = parseDeviceKey(identity, false)
+        const {providerName, serial} = parseDeviceKey(identity)
         const frames = encodeDeviceFrame(providerName, serial, buf(envelope))
         deviceRouter.send([identity, ...frames]).catch((err: any) =>
             log.warn('Undeliverable to device %s: %s', identity.toString(), err?.message))
@@ -203,15 +210,61 @@ export default db.ensureConnectivity(async(options: Options) => {
             .catch((err: any) => log.warn('Broadcast to app failed: %s', err?.message))
     }
 
+    // Only recovery candidates use a route lookup. The catalog concurrency
+    // limit also bounds outstanding probes, including during a proxy outage.
+    const probes = new Map<string, (found?: boolean) => void>()
+    const lookup = (key: string) => new Promise<boolean | undefined>(resolve => {
+        const timer = setTimeout(() => finish(), 1000)
+        timer.unref()
+        const finish = (found?: boolean) => {
+            clearTimeout(timer)
+            probes.delete(key)
+            resolve(found)
+        }
+        probes.set(key, finish)
+        void control(encodeLookup(key))
+    })
+    const store: PresenceStore = options.store ?? {
+        before: cutoff => DeviceModel.loadDevicesPresentBefore(cutoff),
+        async set(serial, provider, present, time, cutoff, current) {
+            if (present) {
+                // Fence an old expiry even on a live-to-live handoff. Advance
+                // the existing CAS field without touching owner or booking.
+                const previous = await db.devices.findOneAndUpdate(
+                    {serial, 'provider.name': provider, $or: [
+                        {presenceChangedAt: {$lte: new Date(time)}}, {presenceChangedAt: {$exists: false}}
+                    ]},
+                    {$set: {present: true, presenceChangedAt: new Date(time)}},
+                    {projection: {_id: 0, present: 1}, returnDocument: 'before'})
+                return {matchedCount: previous && !previous.present ? 1 : 0}
+            }
+            const expected = await DeviceModel.loadPresence(serial, provider, cutoff)
+            if (!expected || !current()) return {matchedCount: 0}
+            return dbapi.setDeviceAbsent(serial, time, provider, cutoff, expected)
+        }
+    }
+    const catalog = new CatalogPresence(store, key => routing.has(key), sendToApp,
+        err => log.error('Presence update failed: %s', err),
+        key => void control(encodeInvalidate(key)), lookup, key => copies?.remove(key))
+    const copies = options.endpoints.presence && options.endpoints.presence.length > 1 ?
+        await shareDeadlines(options.endpoints.presence, options.heartbeatTimeout, {
+            observed: key => {
+                if (!presence.has(key)) catalog.cancel(key)
+            },
+            expired(key, seen) {
+                if (routing.has(key)) return
+                catalog.offline(key, Date.now(), new Date(seen + 1), true)
+            }
+        }) : undefined
+    void catalog.start(options.heartbeatTimeout)
+
     const silentDevices = new SilentDevices(options.heartbeatTimeout, sendToApp, undefined, (providerName, serial) => {
         presence.forget(providerName, serial)
         const key = deviceKey(providerName, serial)
-        sweptKeys.delete(key)
-        _deviceKeyCache.delete(key)
-        if (routing.learnProvider(providerName)) announceProvider(providerName)
-    })
-
-    lifecycle.observe(() => silentDevices.close())
+        copies?.remove(key)
+        catalog.cancel(key)
+        announce(key, true)
+    }, key => withdraw(key), key => announce(key, true))
 
     // Per-request reply helper. wireutil.reply() packs a TransactionDoneMessage
     // without a channel; we re-inject the request's correlationId so the
@@ -233,110 +286,20 @@ export default db.ensureConnectivity(async(options: Options) => {
         }
     }
 
-    // Presence changes are app-bound broadcasts carrying the bare serial.
-    presence.on('present', ({serial}) => {
-        log.info('Device "%s" is present', serial)
-        const now = Date.now()
-        dbapi.setDevicePresent(serial, now)
-        sendToApp(wireutil.pack(DevicePresentMessage, {serial, presenceChangedAt: now}))
+    // Route replay and heartbeat renewal are independent of catalog transitions.
+    presence.on('present', event => {
+        const {providerName, serial} = event
+        const key = deviceKey(providerName, serial)
+        announce(key, false)
+        const now = event.seen = Date.now()
+        copies?.observe(key, now)
+        if (routing.takeInvalidation(key)) catalog.online(key, now)
     })
-
-    presence.on('absent', (event) => {
-        // Evict the parse-cache entry so the key doesn't linger after the device is gone.
-        _deviceKeyCache.delete(deviceKey(event.providerName, event.serial))
-
-        // A swept device is one we seeded from Mongo at startup and never heard
-        // from. Its expiry needs a Mongo re-check, so it is batched separately.
-        if (sweptKeys.delete(deviceKey(event.providerName, event.serial))) {
-            enqueueSweptAbsent(event)
-            return
-        }
-        log.info('Reaping device "%s" due to heartbeat timeout', event.serial)
-
-        const now = Date.now()
-        dbapi.setDeviceAbsent(event.serial, now)
-        sendToApp(wireutil.pack(DeviceAbsentMessage, {serial: event.serial, presenceChangedAt: now}))
-    })
-
-    // ---- startup presence reconciliation ------------------------------------
-    //
-    // Devices left present by a previous processor instance would stay present
-    // forever — the old processor is gone, so nobody is watching their
-    // heartbeats. The proxy elects exactly one processor per proxy lifetime to
-    // clean this up by sending it an INIT with the proxy's start time.
-    //
-    // We only act when the proxy is OLDER than us: that means we are a fresh
-    // generation, so any presence predating our boot belongs to a processor that
-    // is no longer running. If the proxy started after us, it restarted while we
-    // were alive, and the presence records are ours — live TTLs already cover them.
-    let swept = false
-
-    const runStartupSweep = async (proxyStartedAt: number) => {
-        if (swept) {
-            return
-        }
-        swept = true
-
-        if (proxyStartedAt >= startedAt) {
-            log.info('Skipping startup presence sweep: proxy (%s) is not older than us (%s)',
-                proxyStartedAt, startedAt)
-            return
-        }
-
-        const stale = await DeviceModel.loadDevicesPresentBefore(new Date(startedAt))
-        log.info('Startup presence sweep: watching %s device(s) present before our boot', stale.length)
-
-        for (const device of stale) {
-            const providerName = device.provider?.name ?? ''
-            // The DB read may finish after this address has already introduced a silent worker.
-            if (silentDevices.has(providerName, device.serial)) continue
-            sweptKeys.add(deviceKey(providerName, device.serial))
-            // silent: we are NOT claiming these devices, so no 'present'
-            // broadcast. time = startedAt so they all expire together exactly one
-            // heartbeatTimeout after our boot — a live device will heartbeat to us
-            // before then and get promoted off sweptKeys.
-            presence.bump(providerName, device.serial, startedAt, {silent: true})
-        }
+    const offline = (key: string, seen?: number) => {
+        if (!withdraw(key)) return
+        catalog.offline(key, Date.now(), seen === undefined ? undefined : new Date(seen + 1))
     }
-
-    // Swept devices all share time = startedAt, so TTLSet drops them in one
-    // synchronous pass. Batch the expiries to collapse N Mongo round-trips into
-    // a single re-check query.
-    let sweptBatch: PresenceEvent[] = []
-    let sweptFlush: NodeJS.Immediate | null = null
-
-    const enqueueSweptAbsent = (event: PresenceEvent) => {
-        sweptBatch.push(event)
-        sweptFlush ??= setImmediate(() => {
-            sweptFlush = null
-            const batch = sweptBatch
-            sweptBatch = []
-            flushSweptAbsent(batch).catch((err: any) =>
-                log.error('Startup presence sweep failed: %s', err?.message || err))
-        })
-    }
-
-    const flushSweptAbsent = async (batch: PresenceEvent[]) => {
-        // Re-run the exact same filter: a device is only genuinely absent if its
-        // presence STILL predates our boot. If another processor adopted it, the
-        // introduction bumped presenceChangedAt past the cutoff — leave it alone.
-        const stillStale = await DeviceModel.loadDevicesPresentBefore(new Date(startedAt))
-        const stillStaleSerials = new Set(stillStale.map((d: any) => d.serial))
-
-        for (const {serial, providerName} of batch) {
-            if (silentDevices.has(providerName, serial)) continue
-            if (!stillStaleSerials.has(serial)) {
-                log.info('Device "%s" was adopted by another processor, leaving it present', serial)
-                continue
-            }
-            log.info('Marking device "%s" absent: no heartbeat since processor start', serial)
-            const presenceChangedAt = Date.now()
-        // Unlike the live reap path, we persist directly here instead of
-        // relying on the broadcast looping back — we already own this write.
-            await dbapi.setDeviceAbsent(serial, presenceChangedAt)
-            sendToApp(wireutil.pack(DeviceAbsentMessage, {serial, presenceChangedAt}))
-        }
-    }
+    presence.on('absent', ({providerName, serial, seen}) => offline(deviceKey(providerName, serial), seen))
 
     // The dbapi handlers dispatch table.
     //
@@ -348,6 +311,7 @@ export default db.ensureConnectivity(async(options: Options) => {
     //                                forwarding to the app side.
     // The dispatch table is built once; ctx is the only per-message value.
     interface DeviceContext {
+        channel?: string
         providerName: string
         serial: string
         sendToDevice: (envelope: Uint8Array) => void
@@ -380,9 +344,6 @@ export default db.ensureConnectivity(async(options: Options) => {
     on(TemporarilyUnavailableMessage, forwardToApp)
     on(UpdateRemoteConnectUrl, forwardToApp)
     on(InstalledApplications, forwardToApp)
-    on(DeviceHeartbeatMessage, () => {
-        // presence bump is handled up front from the routing identity.
-    })
     on(ResolveAdbPortRequest, async (ctx, message) => {
         try {
             const device = await DeviceModel.loadAdbPort(ctx.providerName, ctx.serial)
@@ -398,34 +359,63 @@ export default db.ensureConnectivity(async(options: Options) => {
             }))
         }
     })
-    on(DeviceIntroductionMessage, async (ctx, message) => {
-        if (!message.silent) {
-            await saveIntroducedDevice(introductionStore, log, message)
-            sendToApp(ctx.data)
+    // Discard late completions if a worker disappeared or a newer introduction
+    // overtook its Mongo write. Entries exist only while the write is in flight.
+    const introducing = new Map<string, DeviceContext>()
+    const introduce = async (ctx: DeviceContext, save: () => Promise<unknown>, forward: boolean) => {
+        const key = deviceKey(ctx.providerName, ctx.serial)
+        introducing.set(key, ctx)
+        try {
+            await save()
+            if (introducing.get(key) !== ctx) return
+            // A new registration can reuse an existing ROUTER identity.
+            // Retire its token, including a provisional pre-registration beat.
+            routing.forget(key)
+            presence.introduce(ctx.providerName, ctx.serial, performance.now(), ctx.channel)
+            if (forward) sendToApp(ctx.data)
+            ctx.sendToDevice(wireutil.pack(DeviceRegisteredMessage, {serial: ctx.serial}, ctx.channel))
         }
-        ctx.sendToDevice(wireutil.pack(DeviceRegisteredMessage, {serial: message.serial}))
+        finally {
+            if (introducing.get(key) === ctx) introducing.delete(key)
+        }
+    }
+    on(DeviceIntroductionMessage, async (ctx, message) => {
+        if (message.serial !== ctx.serial || message.provider?.name !== ctx.providerName) return
+        if (message.silent) ctx.sendToDevice(wireutil.pack(DeviceRegisteredMessage, {serial: ctx.serial}, ctx.channel))
+        else await introduce(ctx, () => saveIntroducedDevice(introductionStore, log, message), true)
     })
-    on(DeviceIosIntroductionMessage, async (ctx, message) => {
-        await dbapi.saveIosDeviceInitialState(options.publicIp, message)
-        ctx.sendToDevice(wireutil.pack(DeviceRegisteredMessage, {serial: message.serial}))
+    on(DeviceIosIntroductionMessage, (ctx, message) => {
+        if (message.serial !== ctx.serial || message.provider?.name !== ctx.providerName) return
+        return introduce(ctx, () => dbapi.saveIosDeviceInitialState(options.publicIp, message), false)
     })
     on(InitializeIosDeviceState, async (ctx, message) => {
-        await dbapi.initializeIosDeviceState(options.publicIp, message)
+        const key = deviceKey(ctx.providerName, ctx.serial)
+        if (message.serial !== ctx.serial || !presence.has(key) || !presence.accepts(key, ctx.channel)) return
+        await dbapi.initializeIosDeviceState(options.publicIp, message, ctx.providerName)
     })
-    on(DevicePresentMessage, async (ctx, message) => {
-        await dbapi.setDevicePresent(message.serial, message.presenceChangedAt)
-        sendToApp(ctx.data)
+    on(DevicePresentMessage, ctx => {
+        if (presence.accepts(deviceKey(ctx.providerName, ctx.serial), ctx.channel)) {
+            presence.introduce(ctx.providerName, ctx.serial, performance.now(), ctx.channel)
+        }
     })
-    on(DeviceAbsentMessage, async (ctx, message) => {
-        await dbapi.setDeviceAbsent(message.serial, message.presenceChangedAt)
-        sendToApp(ctx.data)
+    on(DeviceAbsentMessage, ctx => {
+        const key = deviceKey(ctx.providerName, ctx.serial)
+        if (silentDevices.has(ctx.providerName, ctx.serial)) return
+        if (!presence.accepts(key, ctx.channel) || (introducing.has(key) && introducing.get(key)?.channel !== ctx.channel)) return
+        introducing.delete(key)
+        const seen = presence.forget(ctx.providerName, ctx.serial)
+        offline(key, seen)
     })
-    on(DeviceStatusMessage, (ctx, message) => {
-        dbapi.saveDeviceStatus(message.serial, message.status)
-        sendToApp(ctx.data)
+    on(DeviceStatusMessage, async (ctx, message) => {
+        if (message.serial !== ctx.serial) return
+        const result = await dbapi.saveDeviceStatus(ctx.serial, message.status, ctx.providerName)
+        if (result.matchedCount) sendToApp(ctx.data)
     })
     on(DeviceReadyMessage, async (ctx, message) => {
-        await dbapi.setDeviceReady(message.serial, message.channel)
+        const key = deviceKey(ctx.providerName, ctx.serial)
+        if (message.serial !== ctx.serial || !presence.has(key) || !presence.accepts(key, ctx.channel)) return
+        const result = await dbapi.setDeviceReady(ctx.serial, message.channel, ctx.providerName)
+        if (!result.matchedCount || !presence.has(key) || !presence.accepts(key, ctx.channel)) return
         ctx.sendToDevice(wireutil.envelope(new wire.ProbeMessage()))
         sendToApp(ctx.data)
     })
@@ -569,6 +559,7 @@ export default db.ensureConnectivity(async(options: Options) => {
         // reply is a lazy getter: most handlers never call it, so allocation is
         // deferred to first access. defineProperty caches the result inline.
         const ctx: DeviceContext = {
+            channel: decoded.channel,
             ...parseDeviceKey(senderId),
             sendToDevice: (out) => sendToDevice(senderId, out),
             data: envelope,
@@ -589,47 +580,7 @@ export default db.ensureConnectivity(async(options: Options) => {
             log.error('Handler for %s failed: %s', entry.type.typeName, err?.message || err))
     }
 
-    // Type urls of the presence-relevant messages, precomputed once so the hot
-    // path compares raw strings without per-message typeUrl->name conversions.
-    const INTRO_URL = Any.typeNameToUrl(DeviceIntroductionMessage.typeName)
-    const INTRO_IOS_URL = Any.typeNameToUrl(DeviceIosIntroductionMessage.typeName)
     const HEARTBEAT_URL = Any.typeNameToUrl(DeviceHeartbeatMessage.typeName)
-
-    // A device introduced itself or is heartbeating: keep presence fresh. The
-    // (providerName, serial) come from the routing identity, not the payload.
-    const bumpPresence = (identity: Buffer, kind: 'intro' | 'heartbeat') => {
-        const {providerName, serial} = parseDeviceKey(identity)
-
-        // A real message from the device promotes it off the startup sweep list:
-        // it is demonstrably alive and talking to US, so from here on its normal
-        // TTL governs it and no Mongo re-check is needed on expiry.
-        const wasSwept = sweptKeys.delete(deviceKey(providerName, serial))
-
-        // Announce ONLY when the provider is newly learned. learnProvider returns
-        // true exactly once per provider, so the proxy's provider->processor table
-        // is updated once and not on every heartbeat.
-        if (routing.learnProvider(providerName)) {
-            announceProvider(providerName)
-        }
-
-        if (kind === 'intro' || wasSwept) {
-            // introduce() drops-silent then does a non-silent bump, which calls
-            // create() and emits 'insert' → DevicePresentMessage. This is also
-            // correct for a swept device whose first real message is a heartbeat:
-            // TTLSet already contains the silent seed, so plain bump() would
-            // just relink the existing item without emitting 'insert'.
-            presence.introduce(providerName, serial, Date.now())
-        }
-        else {
-            presence.bump(providerName, serial, Date.now())
-        }
-    }
-
-    // Send a single [A, providerName] up to the proxy. Idempotent on the proxy.
-    const announceProvider = (providerName: string) => {
-        proxyDealer.send(encodeAnnounce(providerName))
-            .catch((err: any) => log.warn('Announce failed: %s', err?.message))
-    }
 
     // Inbound from devices (ROUTER): routing decisions in ProcessorRouting.
     //   via 'dealer'  -> reply headed up to the proxy, forward as-is;
@@ -661,22 +612,23 @@ export default db.ensureConnectivity(async(options: Options) => {
         const typeUrl = decoded.message?.typeUrl
 
         if (decoded.silentEvent) {
-            const {providerName, serial} = parseDeviceKey(senderId, false)
+            const {providerName, serial} = parseDeviceKey(senderId)
             silentDevices.consume(providerName, serial, decoded, bytes => sendToDevice(senderId, bytes))
             return
         }
 
-        // The (providerName, serial) for presence come from the routing
-        // identity, not the message body (a heartbeat only carries serial).
-        if (typeUrl === INTRO_URL || typeUrl === INTRO_IOS_URL) {
-            bumpPresence(senderId, 'intro')
-        }
-        else if (typeUrl === HEARTBEAT_URL) {
-            bumpPresence(senderId, 'heartbeat')
+        if (typeUrl === HEARTBEAT_URL) {
+            const key = senderId.toString()
+            const now = Date.now()
+            if (!presence.heartbeat(key, performance.now(), now)) return
+            copies?.observe(key, now)
+            announce(key, false)
+            if (routing.takeInvalidation(key)) catalog.online(key, now)
+            return
         }
 
-    // Dispatch with a context bound to THIS sender so concurrent devices
-    // never cross-address each other's replies.
+        // Dispatch with a context bound to THIS sender so concurrent devices
+        // never cross-address each other's replies.
         dispatchDeviceMessage(senderId, envelope, decoded)
     }
 
@@ -688,16 +640,19 @@ export default db.ensureConnectivity(async(options: Options) => {
                     deviceRouter.send([send.target, ...send.frames]).catch((err: any) =>
                         log.warn('Undeliverable to %s: %s', send.target!.toString(), err?.message))
                 }
-                else if (send.via === 'init') {
-                    // [I, startedAt] — we are the elected processor for the
-                    // startup presence reconciliation sweep.
-                    const proxyStartedAt = Number(send.frames[0]?.toString())
-                    if (!Number.isFinite(proxyStartedAt)) {
-                        log.warn('Ignoring INIT with unparseable timestamp "%s"', send.frames[0]?.toString())
-                        continue
-                    }
-                    runStartupSweep(proxyStartedAt).catch((err: any) =>
-                        log.error('Startup presence sweep failed: %s', err?.message || err))
+                else if (send.via === 'sync') void synchronize()
+                else if (send.via === 'lookup') {
+                    probes.get(send.frames[1].toString())?.(send.frames[2].toString() === '1')
+                }
+                else if (send.via === 'forget') {
+                    const key = send.frames[1].toString()
+                    const {providerName, serial} = parseDeviceKey(send.frames[1])
+                    introducing.delete(key)
+                    presence.forget(providerName, serial)
+                    silentDevices.forget(key)
+                    catalog.cancel(key)
+                    copies?.remove(key)
+                    routing.forget(key)
                 }
             }
         }
@@ -706,26 +661,22 @@ export default db.ensureConnectivity(async(options: Options) => {
         }
     })
 
-    // Announce anything we already know (none at startup); from then on each
-    // provider is announced once, when it is first learned.
-    announce()
-
-    // Identify ourselves as a processor. If we are the first one on this proxy,
-    // it answers with an INIT and we take on the startup presence sweep.
-    hello()
-
-    // A restarted proxy starts with an empty routing table. Since providers are
-    // announced only once (when first learned), reconnect replays both the full
-    // provider set and HELLO so the new proxy can elect an INIT recipient.
-    proxyDealer.watchReconnect().on('reconnect', () => {
-        log.info('Reconnected to the proxy, replaying announcements')
-        announce()
-        hello()
-    })
+    void synchronize()
+    proxyDealer.on('reconnect', synchronize)
+    proxyDealer.watchReconnect({includeInitial: true})
 
     const shutdown = () => {
+        if (stopped) return
+        stopped = true
+        unobserve?.()
+        clearTimeout(retrySync)
+        copies?.close()
+        catalog.close()
+        for (const finish of probes.values()) finish()
         silentDevices.close()
         presence.stop()
+        routing.clear()
+        introducing.clear()
         ;[deviceRouter, proxyDealer].forEach((sock) => {
             try {
                 sock.close()
@@ -736,7 +687,7 @@ export default db.ensureConnectivity(async(options: Options) => {
         })
     }
 
-    lifecycle.observe(shutdown)
+    const unobserve = lifecycle.observe(shutdown)
 
     // Returned so callers/tests can drive teardown explicitly (mirrors the proxy
     // unit). Leaking a processor leaks its presence TTL timers, which keep firing

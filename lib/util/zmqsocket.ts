@@ -32,6 +32,10 @@ const KEEPALIVE = Number(process.env.ZMQ_KEEPALIVE_INTERVAL || 30)
 
 const baseSocketOptions = () => ({
     linger: 2000,
+    // Never build an unbounded JS promise chain behind a native HWM stall.
+    // A saturated peer must not block unrelated destinations on this ROUTER.
+    sendTimeout: 0,
+    tcpMaxRetransmitTimeout: 30000,
     tcpKeepalive: 1,
     tcpKeepaliveIdle: KEEPALIVE,
     tcpKeepaliveInterval: KEEPALIVE,
@@ -101,7 +105,9 @@ abstract class BaseSocket<T extends Router | Dealer> extends EventEmitter {
     }
 
     async close() {
+        if (!this.active) return
         this.active = false
+        this.emit('close')
         try {
             this.socket.close()
         }
@@ -134,7 +140,19 @@ export class RouterSocket extends BaseSocket<Router> {
     }
 
     async bind(address: string) {
-        await this.socket.bind(address)
+        // libzmq closes listening file descriptors on its I/O thread, after
+        // close() returns. Allow a short handover window for a fast restart.
+        const deadline = performance.now() + 500
+        for (;;) {
+            try {
+                await this.socket.bind(address)
+                break
+            }
+            catch (err: any) {
+                if (err.code !== 'EADDRINUSE' || !this.active || performance.now() >= deadline) throw err
+                await new Promise(resolve => setTimeout(resolve, 25))
+            }
+        }
         log.info('ROUTER bound on %s', address)
         this.startReceiveLoop()
         return this
@@ -148,6 +166,8 @@ export interface DealerOptions {
     // ZMQ_PROBE_ROUTER: send an empty message on connect so the ROUTER learns
     // the identity before the first application message.
     probeRouter?: boolean
+    // Limit a single TCP connection attempt, including reconnects.
+    connectTimeout?: number
     // Whether to run the receive loop (an app-side DEALER receives; a pure
     // sender may skip it).
     receive?: boolean
@@ -160,6 +180,7 @@ export class DealerSocket extends BaseSocket<Dealer> {
         super()
         this.socket = new Dealer({
             ...baseSocketOptions(),
+            ...(options.connectTimeout != null && {connectTimeout: options.connectTimeout}),
             ...(options.routingId != null && {routingId: options.routingId}),
         })
         if (options.probeRouter != null) {

@@ -61,6 +61,9 @@ export interface ProcessCallbacks<TContext = {}, TResources = any> {
      */
     shouldRestart?: (id: string, context: TContext) => boolean | Promise<boolean>
 
+    // Acquire once per resource allocation. Await the disposer before recycling ports.
+    prepare?: (id: string, resources: TResources[]) => Promise<() => Promise<void>>
+
     // Factory function to spawn the actual child process
     spawn: (id: string, context: TContext, resources: TResources[]) => ChildProcess | Promise<ChildProcess>
 }
@@ -80,6 +83,7 @@ export interface ManagedProcess<TContext, TResources> {
     // Currently spawned child, if any. Used to make sure a respawn can never
     // leave the previous child running.
     childProcess?: ChildProcess
+    preparation?: Promise<() => Promise<void>>
 }
 
 export interface ProcessStats {
@@ -191,7 +195,7 @@ export class ProcessManager<TContext = any, TResources = any> {
         this.log.info('Starting process "%s"', id)
         process.state = 'starting'
         process.startTime = Date.now()
-        process.generation++
+        const generation = ++process.generation
 
         return new Promise<boolean>(async(resolve) => {
             let childProcess: ChildProcess | null = null
@@ -315,8 +319,25 @@ export class ProcessManager<TContext = any, TResources = any> {
                     }
                 }
 
-                // Spawn the child process
-                childProcess = await this.callbacks.spawn(id, process.context, [...process.resources])
+                if (this.callbacks.prepare) {
+                    if (this.processes.get(id) !== process || process.generation !== generation) {
+                        resolveOnce(false)
+                        return
+                    }
+                    process.preparation ??= this.callbacks.prepare(id, [...process.resources]).catch(error => {
+                        process.preparation = undefined
+                        throw error
+                    })
+                    await process.preparation
+                    if (this.processes.get(id) !== process || process.generation !== generation) {
+                        resolveOnce(false)
+                        return
+                    }
+                }
+
+                // Install the terminate handler synchronously for synchronous forks.
+                const spawned = this.callbacks.spawn(id, process.context, [...process.resources])
+                childProcess = spawned instanceof Promise ? await spawned : spawned
                 process.childProcess = childProcess
                 this.log.info('Spawned process "%s"', id)
 
@@ -408,6 +429,9 @@ export class ProcessManager<TContext = any, TResources = any> {
                 })
             } catch (err: any) {
                 this.log.error('Failed to spawn process "%s": %s', id, err.message)
+                if (this.processes.get(id) === process && process.generation === generation) {
+                    this.setState(id, 'waiting')
+                }
                 resolveOnce(false)
             }
         })
@@ -451,6 +475,13 @@ export class ProcessManager<TContext = any, TResources = any> {
         const terminate: (() => Promise<void>) | undefined = (process as any).terminateHandler
         ;(process as any).terminateHandler = undefined
         await terminate?.()
+        const preparation = process.preparation
+        process.preparation = undefined
+        if (preparation) {
+            // A concurrent remove can arrive before acquisition finishes.
+            const release = await preparation.catch(() => undefined)
+            await release?.()
+        }
     }
 
     // Remove a process and release its resources once its child has exited

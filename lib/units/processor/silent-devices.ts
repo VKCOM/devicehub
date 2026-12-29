@@ -34,7 +34,9 @@ export class SilentDevices {
         private timeout: number,
         private broadcast: (envelope: Uint8Array) => void,
         private now = () => performance.now(),
-        private onDiscover?: (provider: string, serial: string) => void
+        private onDiscover?: (provider: string, serial: string) => void,
+        private onRemove?: (key: string) => void,
+        private onRenew?: (key: string) => void
     ) {}
 
     has(providerName: string, serial: string): boolean {
@@ -56,6 +58,10 @@ export class SilentDevices {
         const key = deviceKey(providerName, serial)
         const previous = this.live.get(key)
 
+        if (previous && previous.context.instanceId !== context.instanceId && Any.contains(event, DeviceAbsentMessage)) {
+            return true
+        }
+
         if (previous?.context.instanceId === context.instanceId && previous.context.sequence >= context.sequence) {
             return true
         }
@@ -63,6 +69,7 @@ export class SilentDevices {
         if (!previous) {
             this.onDiscover?.(providerName, serial)
         }
+        else this.onRenew?.(key)
 
         const entry = previous ?? {providerName, serial, context, at: 0}
         entry.context = context
@@ -73,7 +80,7 @@ export class SilentDevices {
         this.live.set(key, entry)
 
         if (Any.contains(event, DeviceIntroductionMessage) || Any.contains(event, DeviceIosIntroductionMessage)) {
-            reply(wireutil.pack(DeviceRegisteredMessage, {serial}))
+            reply(wireutil.pack(DeviceRegisteredMessage, {serial}, envelope.channel))
         }
         else if (Any.contains(event, DeviceReadyMessage)) {
             reply(wireutil.pack(ProbeMessage, {}))
@@ -89,10 +96,15 @@ export class SilentDevices {
 
         if (Any.contains(event, DeviceAbsentMessage)) {
             this.live.delete(key)
+            this.onRemove?.(key)
         }
 
         this.scheduleExpiry()
         return true
+    }
+
+    forget(key: string) {
+        if (this.live.delete(key)) this.scheduleExpiry()
     }
 
     expire() {
@@ -104,6 +116,7 @@ export class SilentDevices {
         for (const [key, entry] of this.live) {
             if (now - entry.at < this.timeout) break
             this.live.delete(key)
+            this.onRemove?.(key)
             this.broadcast(wireutil.pack(SilentDeviceEvent, {
                 providerName: entry.providerName, serial: entry.serial,
                 context: {...entry.context, sequence: entry.context.sequence + 1},

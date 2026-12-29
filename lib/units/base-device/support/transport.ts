@@ -6,6 +6,7 @@ import lifecycle from '../../../util/lifecycle.js'
 import {DealerSocket} from '../../../util/zmqsocket.js'
 import {deviceKey} from '../../../wire/frame.js'
 import {DeviceTransport} from '../../../wire/device-transport.js'
+import {processorEndpoint} from './processor-endpoint.js'
 
 const log = logger.createLogger('base-device:support:transport')
 
@@ -29,19 +30,15 @@ export default syrup.serial().define(
         const providerName = options.provider ?? os.hostname()
         const routingId = deviceKey(providerName, options.serial)
 
-        const dealer = new DealerSocket({routingId, probeRouter: true})
+        // Retry a stalled TCP dial before the device presence timeout expires.
+        const dealer = new DealerSocket({routingId, probeRouter: true, connectTimeout: 3000})
         try {
-            await Promise.all(options.endpoints.processor.map(endpoint =>
-                srv.resolve(endpoint).then(records =>
-                    srv.attempt(records, record => {
-                        log.info('Device "%s" connecting to processor "%s"', routingId, record.url)
-                        dealer.connect(record.url)
-                        return Promise.resolve(true)
-                    })
-                )
-            ))
+            const endpoint = processorEndpoint(options.endpoints.processor, routingId)
+            const records = await srv.resolve(endpoint)
+            await srv.attempt(records, record => dealer.connect(record.url))
         }
         catch (err: any) {
+            await dealer.close()
             log.fatal('Unable to connect to processor endpoint: %s', err?.message || err)
             return lifecycle.fatal()
         }
@@ -51,7 +48,10 @@ export default syrup.serial().define(
             inactivityTimeout: options.groupTimeout, hideHeader: options.hideHeader
         } : undefined)
 
-        lifecycle.observe(() => transport.close())
+        dealer.on('reconnect', () => transport.reconnect())
+        dealer.watchReconnect({includeInitial: true})
+        const unobserve = lifecycle.observe(() => transport.close())
+        transport.once('close', unobserve)
         return transport
     }
 )

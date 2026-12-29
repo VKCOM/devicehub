@@ -9,9 +9,9 @@ vi.mock('../../../../lib/db/models/all/index.js', () => ({default: new Proxy({},
 vi.mock('../../../../lib/db/models/device/index.js', () => ({default: {loadAdbPort, loadDevicesPresentBefore: loadPresent}}))
 vi.mock('../../../../lib/db/models/user/index.js', () => ({default: {}}))
 
-const {RouterSocket, DealerSocket} = await import('../../../../lib/util/zmqsocket.js')
+const {DealerSocket} = await import('../../../../lib/util/zmqsocket.js')
 const {DeviceTransport} = await import('../../../../lib/wire/device-transport.js')
-const {encodeEvent, encodeInit, deviceKey} = await import('../../../../lib/wire/frame.js')
+const {encodeEvent, deviceKey, KIND} = await import('../../../../lib/wire/frame.js')
 const {Envelope, InitializeIosDeviceState, DeviceIntroductionMessage, DeviceHeartbeatMessage, DeviceReadyMessage,
     BatteryEvent, DeviceStatusMessage, DeviceStatus, ResolveAdbPortRequest, ResolveAdbPortResponse, SilentDeviceEvent, DeviceAbsentMessage} =
     await import('../../../../lib/wire/wire.js')
@@ -29,18 +29,22 @@ afterEach(async () => {
 
 async function boot() {
     const proxyAddress = `tcp://127.0.0.1:${port++}`, deviceAddress = `tcp://127.0.0.1:${port++}`
-    const proxy = new RouterSocket()
-    await proxy.bind(proxyAddress)
-    closing.push(() => proxy.close())
+    const proxyUnit = (await import('../../../../lib/units/proxy/index.js')).default
+    const proxy = await proxyUnit({endpoints: {router: proxyAddress}})
+    closing.push(() => proxy.router.close())
     const broadcasts: any[] = []
-    let identify!: (identity: Buffer) => void
-    const identity = new Promise<Buffer>(resolve => { identify = resolve })
-    proxy.on('frames', frames => {
-        if (frames[1]?.toString() === 'H') identify(frames[0])
-        if (frames[1]?.toString() === 'B') broadcasts.push(Envelope.fromBinary(frames.at(-1)!))
-    })
+    const observer = new DealerSocket().connect(proxyAddress)
+    closing.push(() => observer.close())
+    observer.on('frames', frames => broadcasts.push(Envelope.fromBinary(frames.at(-1)!)))
+    await observer.send([Buffer.from(KIND.SUBSCRIBE_BROADCAST)])
     const processor = await processorUnit({name: 'silent-isolation', endpoints: {proxy: [proxyAddress], deviceRouter: deviceAddress},
-        heartbeatTimeout: 200, publicIp: '127.0.0.1'} as any)
+        heartbeatTimeout: 200, publicIp: '127.0.0.1', store: {
+        before: loadPresent,
+        set: async (serial, _provider, present, time) => {
+            writes(present ? 'setDevicePresent' : 'setDeviceAbsent', serial, time)
+            return {matchedCount: 1}
+        }
+    }})
     closing.push(() => processor.shutdown())
     const worker = (provider: string, silent: boolean) => {
         const dealer = new DealerSocket({routingId: deviceKey(provider, 'same'), probeRouter: true})
@@ -49,22 +53,21 @@ async function boot() {
         closing.push(() => transport.close())
         return {dealer, transport}
     }
-    return {worker, broadcasts, initialize: async () => proxy.send([await identity, ...encodeInit(Date.now() - 60_000)])}
+    return {worker, broadcasts}
 }
 
 describe('processor silent isolation with real ZMQ and mocked Mongo', () => {
-    it.each(['seed', 'recheck'])('keeps a silent address out of a delayed startup %s result', async (phase) => {
+    it.each(['seed', 'sweep'])('keeps a silent address out of a delayed startup %s result', async (phase) => {
         const stale = [{serial: 'same', provider: {name: 'hidden'}}]
         let resolveRead!: (rows: any[]) => void
-        if (phase === 'recheck') loadPresent.mockResolvedValueOnce(stale)
-        loadPresent.mockImplementationOnce(() => new Promise(resolve => { resolveRead = resolve }))
+        if (phase === 'sweep') loadPresent.mockResolvedValueOnce(stale)
+        else loadPresent.mockImplementationOnce(() => new Promise(resolve => { resolveRead = resolve }))
         const h = await boot()
-        await h.initialize()
-        await vi.waitFor(() => expect(loadPresent).toHaveBeenCalledTimes(phase === 'seed' ? 1 : 2))
+        await vi.waitFor(() => expect(loadPresent).toHaveBeenCalledTimes(1))
         const silent = h.worker('hidden', true)
         silent.transport.send([wireutil.global, wireutil.pack(BatteryEvent, BatteryEvent.create({serial: 'same', level: 50}))])
         await vi.waitFor(() => expect(h.broadcasts.some(e => Any.contains(e.message, SilentDeviceEvent))).toBe(true))
-        resolveRead(stale)
+        if (phase === 'seed') resolveRead(stale)
         await vi.waitFor(() => expect(h.broadcasts.some(e => Any.contains(e.message, SilentDeviceEvent) &&
             Any.contains(Any.unpack(e.message, SilentDeviceEvent).event!, DeviceAbsentMessage))).toBe(true))
         expect(writes).not.toHaveBeenCalled()

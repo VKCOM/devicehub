@@ -242,3 +242,37 @@ describe('ProcessManager shutdown of workers', () => {
         })
     })
 })
+
+describe('resource preparation', () => {
+    it('waits for cleanup before reusing ports and never forks a removed worker', async () => {
+        let finish!: () => void
+        const release = vi.fn(async () => {})
+        const pool = new ResourcePool([7010, 7011])
+        const spawn = vi.fn(() => { throw new Error('unexpected fork') })
+        const manager = new ProcessManager({
+            prepare: () => new Promise(resolve => { finish = () => resolve(release) }),
+            spawn
+        }, {killTimeout: 5000, resourcePool: pool})
+        await manager.create('device', {}, {resourceCount: 2})
+        const starting = manager.start('device')
+        const removing = manager.remove('device')
+        expect(pool.availableCount).toBe(0)
+        finish()
+        expect(await starting).toBe(false)
+        await removing
+        expect(spawn).not.toHaveBeenCalled()
+        expect(release).toHaveBeenCalledOnce()
+        expect(pool.availableCount).toBe(2)
+    })
+
+    it('allows retry after publication fails', async () => {
+        const prepare = vi.fn(async () => { throw new Error('unavailable') })
+        const manager = new ProcessManager({prepare, spawn: vi.fn()}, {killTimeout: 5000})
+        await manager.create('device', {})
+        expect(await manager.start('device')).toBe(false)
+        expect(manager.get('device')?.state).toBe('waiting')
+        expect(await manager.start('device')).toBe(false)
+        expect(prepare).toHaveBeenCalledTimes(2)
+        await manager.cleanup()
+    })
+})

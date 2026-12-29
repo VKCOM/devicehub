@@ -180,6 +180,36 @@ describe.skipIf(!enabled)('device group updates (real MongoDB)', () => {
         expect((await dbapi.loadUser('member')).groups.subscribed).not.toContain('team-group')
     })
 
+    it('claims a release once across two consumers and fences a new session after a lost reply', async() => {
+        const {startDeviceReleases} = await import('../../../lib/units/api/device-releases.js')
+        const jobs = db.collection('deviceReleases')
+        const serial = 'lease-device'
+        const email = 'lease-user'
+        const {insertedId} = await jobs.insertOne({serial, provider: 'p', email, sessionId: 'old', due: new Date(0)})
+        await db.devices.insertOne({serial, provider: {name: 'p'}, owner: {email, sessionId: 'old'}})
+        const tx = {runTransaction: vi.fn(async () => {
+            // The worker applied the release, then a new session started before the acknowledgement.
+            await db.devices.updateOne({serial, 'owner.sessionId': 'old'}, {$set: {'owner.sessionId': 'new'}})
+            throw Error('lost acknowledgement')
+        })}
+        const start = () => Promise.all([startDeviceReleases(tx), startDeviceReleases(tx)])
+        const stops = await start()
+        try {
+            await vi.waitFor(async () => expect((await db.devices.findOne({serial})).owner.sessionId).toBe('new'))
+            expect(tx.runTransaction).toHaveBeenCalledOnce()
+            expect((await jobs.findOne({_id: insertedId})).due.getTime()).toBeGreaterThan(Date.now())
+        }
+        finally { stops.forEach(stop => stop()) }
+        await jobs.updateOne({_id: insertedId}, {$set: {due: new Date(0)}})
+        const restarted = await start()
+        try {
+            await vi.waitFor(async () => expect(await jobs.findOne({_id: insertedId})).toBeNull())
+            expect(tx.runTransaction).toHaveBeenCalledOnce()
+            expect((await db.devices.findOne({serial})).owner).toEqual({email, sessionId: 'new'})
+        }
+        finally { restarted.forEach(stop => stop()) }
+    })
+
     it('rechecks owner, session and privilege before issuing a queued release', async() => {
         const {processRelease} = await import('../../../lib/units/api/device-releases.js')
         const job = {serial: 's', provider: 'p', email: 'controller', sessionId: 'first'}

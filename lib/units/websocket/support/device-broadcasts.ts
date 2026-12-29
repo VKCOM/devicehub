@@ -3,7 +3,7 @@ import type {ClientDispatcher} from './clientDispatcher.js'
 // Authorize device broadcasts once per batch on each gateway. A user may have
 // several tabs. The same query supplies visibility for all of them.
 export interface DeviceAudience {
-    devices: Map<string, {current?: string; origin?: string; owner?: string; sessionId?: string}>
+    devices: Map<string, {current?: string; origin?: string; owner?: string; sessionId?: string; present?: boolean}>
     viewers: Map<string, {admin: boolean; groups: Set<string>}>
 }
 
@@ -71,6 +71,8 @@ export function deliverDeviceBroadcast(
     hub: ClientDispatcher, socketEmails: ReadonlyMap<string, string>
 ) {
     const placement = audience.devices.get(serial)
+    if (type === 'DeviceAbsentMessage' && (placement?.present || placement?.owner)) return
+    if (type === 'DevicePresentMessage' && placement?.present === false) return
     const canSee = (id: string, group?: string) => canViewGroup(audience.viewers.get(socketEmails.get(id) ?? ''), group)
     const visible = (id: string) => !!placement && canSee(id, placement.current)
     if (type === 'CatalogPlacement') {

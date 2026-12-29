@@ -2,6 +2,12 @@
 *.tgz
 .DS_Store
 .env
+**/.env
+**/*.env
+.scratch/
+.meta/
+.build-ha.*
+ui/node_modules/
 .git/
 .idea/
 node_modules/
